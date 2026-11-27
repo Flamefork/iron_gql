@@ -1,0 +1,3 @@
+tests/generated/** linguist-generated
+example/gql/** merge=ours linguist-generated
+uv.lock linguist-generated
