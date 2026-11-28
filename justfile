@@ -3,7 +3,7 @@
 # and a failure only Linux shows used to surface first under a release tag.
 # Pick another Python with `just python=3.14 test`.
 python := trim(read(justfile_directory() / ".python-version"))
-in_docker := quote(just_executable()) + " --justfile " + quote(justfile()) + " python=" + python + " _in-docker"
+in_docker := quote(just_executable()) + " --justfile " + quote(justfile()) + " python=" + python + " run"
 
 # `format` and `lint` run their commands in one container rather than one each:
 # every start builds the image and boots a container anew.
@@ -31,6 +31,9 @@ coverage:
 generate-example:
     {{ in_docker }} python example/generate.py
 
+# `just run <command>` runs any command in that container, and every recipe
+# that runs the project's Python goes through it.
+#
 # The image is built before every run and the container started by the ID of
 # the build: the layers are cached, so a build that changes nothing costs
 # half a second, a changed `uv.lock` rebuilds without a command of its own,
@@ -47,7 +50,7 @@ generate-example:
 # excludes file, which lives outside the tree: it is mounted where ruff looks
 # for one, so ruff in the container skips the same files as on the host.
 [positional-arguments]
-_in-docker *command:
+run +command:
     #!/usr/bin/env bash
     set -euo pipefail
     image=$(docker build --quiet --build-arg python={{ python }} .)

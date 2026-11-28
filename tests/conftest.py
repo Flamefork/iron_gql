@@ -64,6 +64,8 @@ from tests.corpus.generated_oracles import assert_method_namespaces_are_closed
 from tests.corpus.generated_oracles import assert_module_is_self_contained
 from tests.corpus.graphql_over_http import ErrorsForm
 
+PROJECT_ROOT = Path(__file__).parent.parent
+
 type Resolver = Callable[..., object]
 type Resolvers = Mapping[str, Mapping[str, Resolver]]
 
@@ -132,7 +134,9 @@ class BasedPyrightReport(pydantic.BaseModel):
     summary: DiagnosticSummary
 
 
-def basedpyright_report(*check_paths: Path) -> BasedPyrightReport:
+def basedpyright_report(
+    *check_paths: Path, cwd: Path = PROJECT_ROOT
+) -> BasedPyrightReport:
     # Run from the root so the project config applies. A JSON parse error
     # explicitly reports a drift in the response schema instead of getting lost
     # inside a test.
@@ -149,7 +153,7 @@ def basedpyright_report(*check_paths: Path) -> BasedPyrightReport:
         capture_output=True,
         text=True,
         check=False,
-        cwd=Path(__file__).parent.parent,
+        cwd=cwd,
     )
     try:
         return pydantic.TypeAdapter(BasedPyrightReport).validate_json(completed.stdout)
@@ -338,7 +342,7 @@ def run_async[T](coroutine: Coroutine[object, object, T]) -> T:
 
 
 def _readme() -> str:
-    return (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+    return (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
 
 
 def _python_blocks(text: str) -> list[str]:

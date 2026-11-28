@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import PROJECT_ROOT
 from tests.conftest import write_text
 
-ROOT = Path(__file__).parent.parent
-PINNED = (ROOT / ".python-version").read_text(encoding="utf-8").strip()
+PINNED = (PROJECT_ROOT / ".python-version").read_text(encoding="utf-8").strip()
 
 # A stand-in for `docker` that logs each call it gets, one argument per line,
 # and answers `docker build --quiet` with an image ID, the way docker does.
@@ -33,7 +33,7 @@ class Tree:
         self.git_config = tmp_path / "gitconfig"
         self.root.mkdir()
         for name in ("justfile", ".python-version"):
-            shutil.copyfile(ROOT / name, self.root / name)
+            shutil.copyfile(PROJECT_ROOT / name, self.root / name)
         write_text(tmp_path / "bin" / "docker", FAKE_DOCKER)
         (tmp_path / "bin" / "docker").chmod(0o755)
         self.logs.mkdir()
@@ -112,10 +112,19 @@ def tree(tmp_path: Path) -> Tree:
 @pytest.mark.parametrize(
     ("override", "python"), [((), PINNED), (("python=3.14",), "3.14")]
 )
+@pytest.mark.parametrize(
+    ("recipe", "prefix"),
+    [("pytest", ("pytest", "-vv", "--color=yes", "--showlocals")), ("run", ())],
+)
 def test_a_recipe_runs_in_a_container_built_for_its_python(
-    tree: Tree, override: tuple[str, ...], python: str
+    tree: Tree,
+    override: tuple[str, ...],
+    python: str,
+    recipe: str,
+    prefix: tuple[str, ...],
 ) -> None:
-    completed = tree.just(*override, "pytest", "tests/test_x.py", "-k", "a or b")
+    args = ("tests/test_x.py", "-k", "a or b")
+    completed = tree.just(*override, recipe, *args)
 
     assert completed.returncode == 0, completed.stderr
     assert tree.docker_calls() == ["build", "run"]
@@ -126,18 +135,7 @@ def test_a_recipe_runs_in_a_container_built_for_its_python(
         f"python={python}",
         ".",
     ]
-    assert tree.docker_args("run") == [
-        *tree.container(),
-        *(
-            "pytest",
-            "-vv",
-            "--color=yes",
-            "--showlocals",
-            "tests/test_x.py",
-            "-k",
-            "a or b",
-        ),
-    ]
+    assert tree.docker_args("run") == [*tree.container(), *prefix, *args]
 
 
 def test_a_recipe_run_from_a_terminal_attaches_its_input(tree: Tree) -> None:
@@ -280,6 +278,13 @@ def test_a_scoped_mutation_run_without_source_changes_mutates_nothing(
         0,
         "no changed files under src/: nothing to mutate\n",
     )
+    assert tree.docker_calls() == []
+
+
+def test_run_without_a_command_fails_before_docker(tree: Tree) -> None:
+    completed = tree.just("run")
+
+    assert completed.returncode != 0
     assert tree.docker_calls() == []
 
 

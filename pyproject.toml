@@ -58,6 +58,10 @@ dev = [
 ]
 
 [tool.basedpyright]
+# basedpyright, unlike ruff, does not read git's ignores: without a scope of
+# its own it checks every Python file in the tree, the copy of the project
+# mutmut writes into `mutants/` and untracked files included.
+include = ["src", "tests", "example"]
 typeCheckingMode = "all"
 deprecateTypingAliases = true
 reportUnannotatedClassAttribute = "none"
