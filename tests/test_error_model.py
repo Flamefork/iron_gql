@@ -18,7 +18,9 @@ import time
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
 from typing import cast
@@ -66,6 +68,8 @@ from tests.conftest import make_sse_subscription_app
 from tests.conftest import make_subscription_app
 from tests.conftest import readme_block
 from tests.conftest import run_async
+from tests.conftest import run_child
+from tests.conftest import server_address
 
 type _Mode = Literal["async", "sync"]
 type _Operation = Literal["query", "graphql-sse", "graphql-transport-ws"]
@@ -205,9 +209,12 @@ _SOCKET_ADDRESS = pydantic.TypeAdapter(tuple[str, int])
 
 
 # A server that talks raw bytes: connections one after another, each in the
-# hands of `talk` until it returns.
+# hands of `talk` until it returns. What fails the server fails the test that
+# owns it: left in its thread, pytest would pin it on whatever test runs then.
 @contextmanager
-def _tcp_server(talk: Callable[[socket.socket], None]) -> Generator[str]:
+def _tcp_server(
+    talk: Callable[[socket.socket], None], *, finish_within: float = _STEP_TIMEOUT
+) -> Generator[str]:
     stopped = threading.Event()
     with socket.create_server(("127.0.0.1", 0)) as listener:
         listener.settimeout(0.05)
@@ -220,16 +227,22 @@ def _tcp_server(talk: Callable[[socket.socket], None]) -> Generator[str]:
                 except TimeoutError:
                     continue
                 connection.settimeout(_STEP_TIMEOUT)
-                with connection, contextlib.suppress(ConnectionError):
+                with connection:
                     talk(connection)
 
-        thread = threading.Thread(target=serve)
-        thread.start()
+        executor = ThreadPoolExecutor(max_workers=1)
+        served = executor.submit(serve)
+        executor.shutdown(wait=False)
         try:
             yield f"http://127.0.0.1:{port}/graphql"
         finally:
             stopped.set()
-            thread.join(_STEP_TIMEOUT)
+            try:
+                failure = served.exception(finish_within)
+            except TimeoutError:
+                pytest.fail(f"The server still talks {finish_within} s after the test")
+            if failure is not None:
+                raise failure
 
 
 _CONTENT_LENGTH = re.compile(rb"content-length: (\d+)", re.IGNORECASE)
@@ -249,6 +262,12 @@ def _read_request(connection: socket.socket) -> None:
 def _wait_for_hangup(connection: socket.socket) -> None:
     while connection.recv(65536):
         pass
+
+
+# A client that closes with bytes of the server unread hangs up with a reset.
+def _wait_for_hangup_or_reset(connection: socket.socket) -> None:
+    with contextlib.suppress(ConnectionResetError):
+        _wait_for_hangup(connection)
 
 
 def _reset(connection: socket.socket) -> None:
@@ -291,7 +310,11 @@ class _Peer:
         while True:
             for event in self._ws.events():
                 return event
-            self._ws.receive_data(self.connection.recv(65536))
+            data = self.connection.recv(65536)
+            if not data:
+                msg = "The client hung up where the server awaited an event"
+                raise AssertionError(msg)
+            self._ws.receive_data(data)
 
     def accept(self) -> None:
         assert isinstance(self.event(), wsproto.events.Request)
@@ -324,6 +347,52 @@ def _close(code: int, reason: str = "") -> bytes:
     no_code = code == CloseReason.NO_STATUS_RCVD
     payload = b"" if no_code else struct.pack("!H", code) + reason.encode()
     return struct.pack("!BB", 0x88, len(payload)) + payload
+
+
+# The server of a test fails the test that owns it, and not the one that runs
+# when its thread gives up.
+# A broken connection fails it too: a test that provokes one says so.
+@pytest.mark.parametrize(
+    "failure",
+    [AssertionError("not what was awaited"), ConnectionResetError("reset")],
+    ids=["expectation", "connection"],
+)
+def test_a_failure_of_the_test_server_fails_its_test(failure: Exception):
+    talking = threading.Event()
+
+    def talk(connection: socket.socket) -> None:
+        talking.set()
+        connection.recv(65536)
+        raise failure
+
+    with pytest.raises(type(failure)) as caught, _tcp_server(talk) as url:
+        _say(url, b"hello", talking)
+    assert caught.value is failure
+
+
+def test_a_test_server_still_talking_after_its_test_fails_it():
+    talking = threading.Event()
+    let_go = threading.Event()
+
+    def talk(_connection: socket.socket) -> None:
+        talking.set()
+        let_go.wait()
+
+    try:
+        with (
+            pytest.raises(pytest.fail.Exception, match="still talks"),
+            _tcp_server(talk, finish_within=_STEP) as url,
+        ):
+            _say(url, b"hello", talking)
+    finally:
+        let_go.set()
+
+
+# Sends `data` and returns once the server has the connection in hand.
+def _say(url: str, data: bytes, talking: threading.Event) -> None:
+    with socket.create_connection(server_address(url)) as connection:
+        connection.sendall(data)
+        assert talking.wait(_STEP_TIMEOUT)
 
 
 # --- the types -----------------------------------------------------------
@@ -1416,6 +1485,99 @@ def test_the_codes_from_4000_to_4999_refuse(mode: _Mode, code: int):
         assert type(error) is SubscriptionInterruptedError
 
 
+type _Ending = Literal["complete", "error"]
+_ENDINGS: tuple[_Ending, ...] = ("complete", "error")
+
+
+# The server's end of a subscription that ends while the server never answers
+# its close frame: the frame comes first, then the hang-up; the connection stays
+# open on this side until `let_go`.
+def _keeping_quiet(
+    ending: _Ending, let_go: threading.Event
+) -> Callable[[socket.socket], None]:
+    def talk(connection: socket.socket) -> None:
+        peer = _Peer(connection)
+        peer.acknowledge()
+        if ending == "complete":
+            peer.send(*_COUNTED)
+        close = peer.event()
+        assert isinstance(close, wsproto.events.CloseConnection)
+        assert close.code == CloseReason.NORMAL_CLOSURE
+        _wait_for_hangup(connection)
+        let_go.wait()
+
+    return talk
+
+
+# A subscription hangs up on a server that never answers its close frame,
+# whether it ends with `complete` or with an error of its `with`. Left after a
+# pause, the session waits in a read as it is closed, which is where a bare
+# close of a socket on Linux sends nothing; behind `complete`, the read may not
+# have started again yet.
+@_every_mode
+@pytest.mark.parametrize("ending", _ENDINGS)
+def test_a_subscription_that_ends_hangs_up_on_a_server_that_keeps_quiet(
+    mode: _Mode, ending: _Ending
+):
+    let_go = threading.Event()
+    let_go.set()
+    error = ValueError("left")
+
+    def leave() -> None:
+        time.sleep(_STEP)
+        raise error
+
+    with _tcp_server(_keeping_quiet(ending, let_go)) as url:
+        match ending:
+            case "complete":
+                assert _call(mode, "graphql-transport-ws", url) == [1]
+            case "error":
+                with pytest.raises(ValueError, match="left") as caught:
+                    _call(mode, "graphql-transport-ws", url, body=leave)
+                assert caught.value is error
+
+
+# What a sync subscription leaves behind once it ends: an interpreter that
+# exits while the server still holds the connection, its client never closed.
+_SUBSCRIBE_AND_EXIT = """
+import time
+
+import pydantic
+
+from iron_gql.runtime import GQLClient
+
+class Result(pydantic.BaseModel):
+    counter: int
+
+client = GQLClient(base_url={url!r}, subscription_protocol="graphql-transport-ws")
+try:
+    with client.subscribe(
+        Result, "subscription {{ counter }}", variables={{}}, options={{}}
+    ) as stream:
+        if {ending!r} == "error":
+            time.sleep({pause!r})
+            raise ValueError("left")
+        print([item.counter for item in stream])
+except ValueError as error:
+    print(error)
+"""
+
+
+@pytest.mark.parametrize("ending", _ENDINGS)
+def test_a_sync_subscription_that_ends_lets_the_interpreter_exit(
+    ending: _Ending, tmp_path: Path
+):
+    let_go = threading.Event()
+    with _tcp_server(_keeping_quiet(ending, let_go)) as url:
+        script = _SUBSCRIBE_AND_EXIT.format(url=url, ending=ending, pause=_STEP)
+        try:
+            child = run_child(str(tmp_path), script, timeout=_STEP_TIMEOUT)
+        finally:
+            let_go.set()
+    assert (child.returncode, child.stderr) == (0, "")
+    assert child.stdout == ("[1]\n" if ending == "complete" else "left\n")
+
+
 @pytest.mark.parametrize("moment", ["before-accept", *_MOMENTS])
 @pytest.mark.parametrize("code", [1000, 1009, 1011, 4403])
 def test_a_close_by_a_target_app_is_judged_by_its_code(moment: str, code: int):
@@ -1439,7 +1601,7 @@ def test_a_message_over_the_size_limit_is_a_protocol_error(mode: _Mode):
         peer = _Peer(connection)
         peer.acknowledge()
         peer.send(_message({"type": "next", "payload": "x" * 100_000}))
-        _wait_for_hangup(connection)
+        _wait_for_hangup_or_reset(connection)
 
     with _tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url)

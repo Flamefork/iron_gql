@@ -1,12 +1,17 @@
+import socket
 from collections.abc import AsyncGenerator
 from collections.abc import Generator
 from contextlib import contextmanager
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 from typing import Literal
+from typing import Self
+from typing import override
 
 import httpx2
 import pydantic
+from httpcore2 import NetworkStream
 from httpx2.websockets import AsyncWebSocketSession
 from httpx2.websockets import WebSocketSession
 from wsproto.utilities import LocalProtocolError
@@ -221,6 +226,44 @@ async def _async_ws_receive_messages[T: pydantic.BaseModel](
                 pass
             case "stop":
                 return
+
+
+# The sync session of `httpx2` reads in a thread of an executor and ends with a
+# bare `close()` of its socket. On Linux that close neither wakes the read nor
+# sends FIN, so against a server that does not answer the close frame the
+# connection outlives the session, and the blocked thread holds the interpreter
+# at exit. A shutdown after the close frame ends both.
+class HangingUpSession(WebSocketSession):
+    @override
+    def __enter__(self) -> Self:
+        self.stream: NetworkStream = _HangingUpStream(self.stream)
+        return super().__enter__()
+
+
+class _HangingUpStream(NetworkStream):
+    def __init__(self, stream: NetworkStream):
+        self._stream = stream
+
+    @override
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        return self._stream.read(max_bytes, timeout)
+
+    @override
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        self._stream.write(buffer, timeout)
+
+    @override
+    def close(self) -> None:
+        # httpcore2 types what a stream holds as `Any`; each of its sync
+        # streams holds its socket under "socket".
+        sock: socket.socket = self._stream.get_extra_info("socket")  # pyright: ignore[reportAny]
+        # The shutdown is the best this close can add, never a reason to skip
+        # it: it fails on a connection already gone -- ENOTCONN, ended by the
+        # server, or EBADF, closed by an earlier close of the session -- and
+        # where a security policy refuses it, which leaves the bare close.
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+        self._stream.close()
 
 
 def _send(ws: WebSocketSession, message: dict[str, Any], stage: _Stage) -> bool:

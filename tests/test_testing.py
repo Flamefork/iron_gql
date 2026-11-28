@@ -21,7 +21,6 @@ from types import ModuleType
 from typing import Literal
 from typing import cast
 from typing import override
-from urllib.parse import urlsplit
 
 import httpx2
 import pydantic
@@ -47,6 +46,7 @@ from iron_gql.testing.server import live_asgi_server
 from tests.conftest import ProjectBuilder
 from tests.conftest import build_schema
 from tests.conftest import generated_package
+from tests.conftest import server_address
 from tests.conftest import setup_httpserver
 
 _PING_SCHEMA = """
@@ -566,12 +566,10 @@ def test_live_asgi_server_serves_the_given_path_and_frees_the_port():
         assert response.json() == {"data": {"ping": "pong"}}
     assert scope_types == ["http"]
 
-    port = urlsplit(base_url).port
-    assert port is not None
     with socket.socket() as probe:
         probe.settimeout(2)
         with pytest.raises(ConnectionRefusedError):
-            probe.connect(("127.0.0.1", port))
+            probe.connect(server_address(base_url))
 
 
 def test_live_asgi_server_reraises_a_failed_startup():
@@ -597,12 +595,10 @@ async def test_async_live_asgi_server_serves_in_the_calling_loop():
         assert response.json() == {"data": {"ping": "pong"}}
 
     assert seen_from_app == [("http", asyncio.get_running_loop())]
-    port = urlsplit(base_url).port
-    assert port is not None
     with socket.socket() as probe:
         probe.settimeout(2)
         with pytest.raises(ConnectionRefusedError):
-            probe.connect(("127.0.0.1", port))
+            probe.connect(server_address(base_url))
 
 
 async def test_async_live_asgi_server_reraises_a_failed_startup():
@@ -655,7 +651,7 @@ def test_live_asgi_server_tears_down_past_a_hanging_request():
 
     with (
         live_asgi_server(app) as base_url,
-        socket.create_connection(_server_address(base_url)) as client,
+        socket.create_connection(server_address(base_url)) as client,
     ):
         client.sendall(_REQUEST)
         assert reached.wait(timeout=5)
@@ -699,12 +695,6 @@ def _descriptors() -> set[int]:
     return {int(entry.name) for entry in Path("/dev/fd").iterdir()}
 
 
-def _server_address(base_url: str) -> tuple[str, int]:
-    port = urlsplit(base_url).port
-    assert port is not None
-    return "127.0.0.1", port
-
-
 # The server runs in this process, so its end of a connection is one of the
 # descriptors opened since the server started: the socket whose local and peer
 # addresses mirror the client's. The option is then read from the OS, not from
@@ -746,7 +736,7 @@ def test_live_asgi_server_accepts_connections_without_nagle_delay():
     before = _descriptors()
     with (
         live_asgi_server(_ok_app) as base_url,
-        socket.create_connection(_server_address(base_url)) as client,
+        socket.create_connection(server_address(base_url)) as client,
     ):
         client.sendall(_REQUEST)
         received = b""
@@ -761,7 +751,7 @@ async def test_async_live_asgi_server_accepts_connections_without_nagle_delay():
     async with async_live_asgi_server(_ok_app) as base_url:
         with socket.socket() as client:
             client.setblocking(False)
-            await loop.sock_connect(client, _server_address(base_url))
+            await loop.sock_connect(client, server_address(base_url))
             await loop.sock_sendall(client, _REQUEST)
             received = b""
             while b"pong" not in received:

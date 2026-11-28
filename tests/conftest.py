@@ -21,6 +21,7 @@ from types import ModuleType
 from typing import Any
 from typing import Unpack
 from typing import cast
+from urllib.parse import urlsplit
 
 import graphql
 import pydantic
@@ -666,3 +667,28 @@ def test_project(
     builder = ProjectBuilder(root=tmp_path, _monkeypatch=monkeypatch)
     yield builder
     builder.clear_import_state()
+
+
+_ADDRESS = pydantic.TypeAdapter(tuple[str, int])
+
+
+# Where to open a raw connection to a server from its URL.
+def server_address(base_url: str) -> tuple[str, int]:
+    url = urlsplit(base_url)
+    return _ADDRESS.validate_python((url.hostname, url.port))
+
+
+# A fresh interpreter, so what it prints at exit is its own and how it exits is
+# its own: under pytest the test process outlives the client, and
+# `filterwarnings` decides what a warning becomes.
+def run_child(
+    root: str, script: str, *, timeout: float = 30
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-W", "error::ResourceWarning", "-c", script],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )

@@ -54,6 +54,7 @@ from iron_gql.sse import graphql_sse_subscribe
 from iron_gql.transport import own_error
 from iron_gql.transport import reading_body
 from iron_gql.transport import translated
+from iron_gql.websockets import HangingUpSession
 from iron_gql.websockets import async_graphql_ws_subscribe
 from iron_gql.websockets import graphql_ws_subscribe
 from iron_gql.websockets import ws_url
@@ -1026,7 +1027,9 @@ class GQLClient:
                 with ExitStack() as stack:
                     with translated(_OPENING_WS):
                         ws = stack.enter_context(
-                            WebSocketClient(self._open_http()).connect(
+                            WebSocketClient(
+                                self._open_http(), session_class=HangingUpSession
+                            ).connect(
                                 url,
                                 subprotocols=["graphql-transport-ws"],
                                 **call.request,

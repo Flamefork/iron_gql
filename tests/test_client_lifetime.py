@@ -1,8 +1,6 @@
 import asyncio
 import gc
 import importlib
-import subprocess
-import sys
 import threading
 import warnings
 from collections.abc import AsyncIterator
@@ -37,6 +35,7 @@ from iron_gql.testing.server import live_asgi_server
 from tests.conftest import ProjectBuilder
 from tests.conftest import accept_graphql_sse
 from tests.conftest import run_async
+from tests.conftest import run_child
 
 _SCHEMA = """
 type Query { ping: String! }
@@ -136,20 +135,6 @@ def server() -> Iterator[tuple[_Server, str]]:
         yield app, base_url
 
 
-# A fresh interpreter, so what it prints at exit is its own: under pytest the
-# test process outlives the client and `filterwarnings` decides what a warning
-# becomes.
-def _run_child(root: str, script: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, "-W", "error::ResourceWarning", "-c", script],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-
-
 # The open file descriptors of the child, counted by the OS rather than asked of
 # the client: a closed connection is one descriptor fewer.
 _OPEN_FDS = """
@@ -169,7 +154,7 @@ def test_sync_module_client_closes_its_connection_at_exit(
 
     # Exit hooks run last registered first: this one, registered before the
     # module exists, runs after every hook the module's client registers.
-    child = _run_child(
+    child = run_child(
         str(test_project.root),
         _OPEN_FDS
         + """
@@ -196,7 +181,7 @@ def test_sync_client_dropped_without_close_closes_its_connection_on_collection(
 ):
     _app, base_url = server
 
-    child = _run_child(
+    child = run_child(
         str(tmp_path),
         _OPEN_FDS
         + f"""
@@ -232,7 +217,7 @@ def test_sync_client_connection_is_inherited_by_a_forked_child(
 ):
     app, base_url = server
 
-    child = _run_child(
+    child = run_child(
         str(tmp_path),
         f"""
 import os
