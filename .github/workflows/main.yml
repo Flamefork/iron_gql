@@ -16,17 +16,13 @@ jobs:
         uses: actions/checkout@v7
       - name: Install just
         uses: extractions/setup-just@v4
-      - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.0
-        with:
-          python-version: ${{ matrix.python-version }}
       - name: Run lint
-        run: just lint
+        run: just python=${{ matrix.python-version }} lint
       - name: Run test
-        run: just test
+        run: just python=${{ matrix.python-version }} test
       - name: Check example is up to date
         run: |
-          just generate-example
+          just python=${{ matrix.python-version }} generate-example
           git diff --exit-code example/
       - name: Check generated test packages are committed
         run: |

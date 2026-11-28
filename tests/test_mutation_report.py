@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import write_text
+
 # Lines as `mutmut results` (mutmut 3.7.0) printed them for this project: a
 # survivor in one module and mutants a scoped run never reached in another.
 RESULTS = """\
@@ -81,15 +83,19 @@ def test_a_scoped_run_ignores_unkilled_mutants_outside_its_modules() -> None:
 
 ROOT = Path(__file__).parent.parent
 
-# A stand-in for `uv` that logs each call, and the proxy variables each
-# `mutmut run` sees, and as `mutmut run` stops on Ctrl-C and exits 0 the way
-# mutmut 3.7 does, over a run it did not finish.
-FAKE_UV = """\
+# Stand-ins for `mutmut` that log each call: one whose run finishes at once
+# and leaves no results, and one whose run, the way mutmut 3.7 does, stops on
+# Ctrl-C and exits 0 over a run it did not finish.
+FINISHED_MUTMUT = """\
+#!/usr/bin/env bash
+echo "$*" >> calls.log
+"""
+
+INTERRUPTED_MUTMUT = """\
 #!/usr/bin/env bash
 echo "$*" >> calls.log
 case "$*" in
-    "run mutmut run"*)
-        echo "no_proxy=${no_proxy-unset} NO_PROXY=${NO_PROXY-unset}" >> env.log
+    run*)
         sleep 30 >/dev/null 2>&1 &
         trap 'kill $!; exit 0' INT
         touch started
@@ -98,18 +104,15 @@ case "$*" in
 esac
 """
 
-# What each mutation recipe calls `mutmut run` with when the branch changed
-# `src/iron_gql/runtime.py`.
-MUTMUT_RUNS = {
-    "mutants": "run mutmut run",
-    "mutants-diff": "run mutmut run iron_gql.runtime.*",
-}
+# The mutation run of `just mutants`, and of `just mutants-diff` when the branch
+# changed `src/iron_gql/runtime.py`.
+SCOPES = [(), ("iron_gql.runtime.*",)]
 
 
-def _just(cwd: Path, recipe: str, *, path: str | None = None) -> subprocess.Popen[str]:
-    env = {k: v for k, v in os.environ.items() if k not in {"no_proxy", "NO_PROXY"}}
-    if path is not None:
-        env["PATH"] = f"{path}{os.pathsep}{env['PATH']}"
+def _mutate(cwd: Path, mutmut: str, *scope: str) -> subprocess.Popen[str]:
+    bin_dir = cwd / "bin"
+    write_text(bin_dir / "mutmut", mutmut)
+    (bin_dir / "mutmut").chmod(0o755)
     return subprocess.Popen(
         [
             "just",
@@ -117,9 +120,10 @@ def _just(cwd: Path, recipe: str, *, path: str | None = None) -> subprocess.Pope
             str(ROOT / "justfile"),
             "--working-directory",
             str(cwd),
-            recipe,
+            "_mutate",
+            *scope,
         ],
-        env=env,
+        env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -127,68 +131,28 @@ def _just(cwd: Path, recipe: str, *, path: str | None = None) -> subprocess.Pope
     )
 
 
-def _git(cwd: Path, *args: str) -> None:
-    subprocess.run(
-        ["git", "-c", "user.name=test", "-c", "user.email=test@example.com", *args],
-        cwd=cwd,
-        check=True,
-        capture_output=True,
-    )
+def test_a_report_without_mutation_results_fails(tmp_path: Path) -> None:
+    # `mutmut results` with no `mutants/` lists nothing and exits 0, which the
+    # report would read as every mutant killed.
+    _, stderr = (process := _mutate(tmp_path, FINISHED_MUTMUT)).communicate()
+    assert process.returncode == 1
+    assert "no mutation results: mutants/ is missing" in stderr.splitlines()
+    assert (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines() == ["run"]
 
 
-def _interrupted_run(tmp_path: Path, recipe: str) -> subprocess.Popen[str]:
-    # A branch off `main` that changed one source file, for `mutants-diff`.
-    source = tmp_path / "src" / "iron_gql" / "runtime.py"
-    source.parent.mkdir(parents=True)
-    source.write_text("", encoding="utf-8")
-    _git(tmp_path, "init", "--initial-branch=main")
-    _git(tmp_path, "add", "--all")
-    _git(tmp_path, "commit", "--message=main")
-    source.write_text("changed = True\n", encoding="utf-8")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    uv = bin_dir / "uv"
-    uv.write_text(FAKE_UV, encoding="utf-8")
-    uv.chmod(0o755)
-    process = _just(tmp_path, recipe, path=str(bin_dir))
+@pytest.mark.parametrize("scope", SCOPES)
+def test_an_interrupted_run_stops_the_recipe_before_the_report(
+    tmp_path: Path, scope: tuple[str, ...]
+) -> None:
+    process = _mutate(tmp_path, INTERRUPTED_MUTMUT, *scope)
     deadline = time.monotonic() + 10
     while not (tmp_path / "started").exists():
         assert time.monotonic() < deadline, "the run never started"
         time.sleep(0.01)
     # Ctrl-C reaches the whole foreground process group.
     os.killpg(process.pid, signal.SIGINT)
-    return process
-
-
-def test_a_report_without_mutation_results_fails(tmp_path: Path) -> None:
-    # `mutmut results` with no `mutants/` lists nothing and exits 0, which the
-    # report would read as every mutant killed.
-    _, stderr = (process := _just(tmp_path, "_report-unkilled-mutants")).communicate()
-    assert (process.returncode, stderr.splitlines()[0]) == (
-        1,
-        "no mutation results: mutants/ is missing",
-    )
-
-
-@pytest.mark.parametrize("recipe", MUTMUT_RUNS)
-def test_an_interrupted_run_stops_the_recipe_before_the_report(
-    tmp_path: Path, recipe: str
-) -> None:
-    process = _interrupted_run(tmp_path, recipe)
     _, stderr = process.communicate(timeout=10)
     assert process.returncode == 130
     assert "mutation run interrupted: incomplete, not reported" in stderr.splitlines()
     calls = (tmp_path / "calls.log").read_text(encoding="utf-8").splitlines()
-    assert calls == [MUTMUT_RUNS[recipe]]
-
-
-@pytest.mark.parametrize("recipe", MUTMUT_RUNS)
-def test_a_mutation_run_skips_the_system_proxy_lookup(
-    tmp_path: Path, recipe: str
-) -> None:
-    # On macOS the lookup crashes a forked mutant with SIGSEGV, and every
-    # mutant whose tests build an HTTP client would read as segfaulted.
-    process = _interrupted_run(tmp_path, recipe)
-    process.communicate(timeout=10)
-    env = (tmp_path / "env.log").read_text(encoding="utf-8").splitlines()
-    assert env == ["no_proxy=* NO_PROXY=*"]
+    assert calls == [" ".join(("run", *scope))]

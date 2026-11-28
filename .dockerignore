@@ -1,0 +1,5 @@
+# The image takes only what its dependency layer installs from; the tree
+# itself is mounted at run time.
+*
+!pyproject.toml
+!uv.lock
