@@ -1,5 +1,4 @@
 import asyncio
-import socket
 import threading
 from collections.abc import AsyncGenerator
 from collections.abc import Awaitable
@@ -26,6 +25,7 @@ from iron_gql.runtime import SubscriptionProtocol
 from iron_gql.testing.server import async_live_asgi_server
 from iron_gql.testing.server import live_asgi_server
 from tests.conftest import ProjectBuilder
+from tests.conftest import RawConnection
 from tests.conftest import SSETestRequest
 from tests.conftest import accept_graphql_sse
 from tests.conftest import errors_read_by_form
@@ -33,7 +33,6 @@ from tests.conftest import generated_package
 from tests.conftest import make_sse_subscription_app
 from tests.conftest import make_subscription_app
 from tests.conftest import read_request
-from tests.conftest import reset_on_close
 from tests.conftest import tcp_server
 from tests.conftest import use_package_client
 from tests.corpus.graphql_over_http import ERRORS_FORMS
@@ -513,12 +512,12 @@ async def test_connection_reset_mid_stream_is_an_interruption():
     # overtakes is lost.
     first_delivered = threading.Event()
 
-    def reset_after_first_event(connection: socket.socket) -> None:
+    def reset_after_first_event(connection: RawConnection) -> None:
         read_request(connection)
         connection.sendall(_RESET_RESPONSE_HEAD + _RESET_CHUNK)
         delivered = first_delivered.wait(_STEP_TIMEOUT)
         assert delivered, "The client never handed the first event over"
-        reset_on_close(connection)
+        connection.reset_on_close()
 
     counters: list[int] = []
 

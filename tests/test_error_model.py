@@ -7,7 +7,6 @@ body that cannot be read, a close frame -- and what must not be taken for one.
 """
 
 import asyncio
-import contextlib
 import gzip
 import json
 import re
@@ -62,6 +61,8 @@ from iron_gql.runtime import GQLOperationOptions
 from iron_gql.testing.server import live_asgi_server
 from iron_gql.testing.ws import SUBPROTOCOL
 from iron_gql.testing.ws import accept_graphql_ws
+from tests.conftest import HungUpError
+from tests.conftest import RawConnection
 from tests.conftest import accept_graphql_sse
 from tests.conftest import make_sse_subscription_app
 from tests.conftest import make_subscription_app
@@ -72,18 +73,23 @@ from tests.conftest import run_async
 from tests.conftest import run_child
 from tests.conftest import server_address
 from tests.conftest import tcp_server
+from tests.conftest import wait_for_hangup
 
 type _Mode = Literal["async", "sync"]
 type _Operation = Literal["query", "graphql-sse", "graphql-transport-ws"]
+# How the client of a raw server leaves it.
+type _Departure = Literal["EOF", "reset"]
 
 _MODES: tuple[_Mode, ...] = ("async", "sync")
 _HTTP_OPERATIONS: tuple[_Operation, ...] = ("query", "graphql-sse")
 _SUBSCRIPTIONS: tuple[_Operation, ...] = ("graphql-sse", "graphql-transport-ws")
 _OPERATIONS: tuple[_Operation, ...] = ("query", *_SUBSCRIPTIONS)
+_DEPARTURES: tuple[_Departure, ...] = ("EOF", "reset")
 
 _every_mode = pytest.mark.parametrize("mode", _MODES)
 _every_operation = pytest.mark.parametrize("operation", _OPERATIONS)
 _http_operations = pytest.mark.parametrize("operation", _HTTP_OPERATIONS)
+_every_departure = pytest.mark.parametrize("departure", _DEPARTURES)
 
 # Long enough for any healthy step, short enough to fail before pytest does.
 _STEP_TIMEOUT = 10
@@ -210,19 +216,8 @@ def _in_process_failure(
 _SOCKET_ADDRESS = pydantic.TypeAdapter(tuple[str, int])
 
 
-def _wait_for_hangup(connection: socket.socket) -> None:
-    while connection.recv(65536):
-        pass
-
-
-# A client that closes with bytes of the server unread hangs up with a reset.
-def _wait_for_hangup_or_reset(connection: socket.socket) -> None:
-    with contextlib.suppress(ConnectionResetError):
-        _wait_for_hangup(connection)
-
-
-def _answering(response: bytes) -> Callable[[socket.socket], None]:
-    def talk(connection: socket.socket) -> None:
+def _answering(response: bytes) -> Callable[[RawConnection], None]:
+    def talk(connection: RawConnection) -> None:
         read_request(connection)
         connection.sendall(response)
 
@@ -248,7 +243,7 @@ def _response(
 # The server's end of one websocket over a raw socket: unlike an ASGI app, it
 # can send a close without a code, a close right behind a message, or nothing.
 class _Peer:
-    def __init__(self, connection: socket.socket):
+    def __init__(self, connection: RawConnection):
         self.connection = connection
         self._ws = wsproto.WSConnection(wsproto.ConnectionType.SERVER)
 
@@ -256,10 +251,13 @@ class _Peer:
         while True:
             for event in self._ws.events():
                 return event
-            data = self.connection.recv(65536)
-            if not data:
-                msg = "The client hung up where the server awaited an event"
-                raise AssertionError(msg)
+            try:
+                data = self.connection.receive()
+            except HungUpError as hung_up:
+                msg = (
+                    f"The client hung up ({hung_up}) where the server awaited an event"
+                )
+                raise AssertionError(msg) from hung_up
             self._ws.receive_data(data)
 
     def accept(self) -> None:
@@ -297,7 +295,7 @@ def _close(code: int, reason: str = "") -> bytes:
 
 # The server of a test fails the test that owns it, and not the one that runs
 # when its thread gives up.
-# A broken connection fails it too: a test that provokes one says so.
+# So does a broken connection that `talk` raises.
 @pytest.mark.parametrize(
     "failure",
     [AssertionError("not what was awaited"), ConnectionResetError("reset")],
@@ -306,9 +304,9 @@ def _close(code: int, reason: str = "") -> bytes:
 def test_a_failure_of_the_test_server_fails_its_test(failure: Exception):
     talking = threading.Event()
 
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         talking.set()
-        connection.recv(65536)
+        connection.receive()
         raise failure
 
     with pytest.raises(type(failure)) as caught, tcp_server(talk) as url:
@@ -323,7 +321,7 @@ def test_a_test_server_still_talking_after_its_test_fails_it():
     let_go = threading.Event()
     servers: list[threading.Thread] = []
 
-    def talk(_connection: socket.socket) -> None:
+    def talk(_connection: RawConnection) -> None:
         servers.append(threading.current_thread())
         talking.set()
         let_go.wait()
@@ -351,25 +349,134 @@ def test_a_test_server_still_talking_after_its_test_fails_it():
     ],
     ids=["head", "body"],
 )
-def test_a_request_cut_short_fails_the_server_reading_it(request_part: bytes):
+@_every_departure
+def test_a_request_cut_short_fails_the_server_reading_it(
+    request_part: bytes, departure: _Departure
+):
     talking = threading.Event()
 
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         talking.set()
         read_request(connection)
 
     with (
-        pytest.raises(AssertionError, match="hung up in the middle of its request"),
+        pytest.raises(
+            AssertionError,
+            match=(
+                rf"hung up \({departure}\) in the middle of its request: "
+                + re.escape(repr(request_part))
+                + "$"
+            ),
+        ),
         tcp_server(talk) as url,
     ):
-        _say(url, request_part, talking)
+        _say(url, request_part, talking, departure)
 
 
-# Sends `data` and returns once the server has the connection in hand.
-def _say(url: str, data: bytes, talking: threading.Event) -> None:
+# Which of the two forms a client leaves in is up to the platform and the
+# timing: the server that waits for it to go takes either.
+@_every_departure
+def test_a_client_that_leaves_ends_the_wait_for_its_hangup(departure: _Departure):
+    talking = threading.Event()
+
+    def talk(connection: RawConnection) -> None:
+        talking.set()
+        wait_for_hangup(connection)
+
+    with tcp_server(talk) as url:
+        _say(url, b"hello", talking, departure)
+
+
+# What a client sends until it leaves reaches the server whole. A reset drops
+# what it overtakes, so the client leaves with a FIN here.
+def test_what_a_client_sends_until_it_leaves_is_received_whole():
+    talking = threading.Event()
+    sent = b"hello" * 20_000
+    received: list[bytes] = []
+
+    def talk(connection: RawConnection) -> None:
+        talking.set()
+        received.append(b"".join(connection.receive_until_hangup()))
+
+    with tcp_server(talk) as url:
+        _say(url, sent, talking)
+    assert received == [sent]
+
+
+# The wait for a hangup holds while the client stays, and any other failed
+# read fails the server: a read that outlasts a step with the client still
+# there is no hangup.
+def test_a_read_that_fails_otherwise_fails_the_server_waiting_for_a_hangup():
+    gave_up = threading.Event()
+    in_time: list[bool] = []
+
+    def talk(connection: RawConnection) -> None:
+        try:
+            wait_for_hangup(connection)
+        finally:
+            gave_up.set()
+
+    with (
+        pytest.raises(TimeoutError),
+        tcp_server(talk, step_timeout=_STEP) as url,
+        socket.create_connection(server_address(url)),
+    ):
+        in_time.append(gave_up.wait(_STEP_TIMEOUT / 2))
+    # Well short of the default step: the read gave up on `step_timeout`.
+    assert in_time == [True]
+
+
+# Only a read takes a client that has left for a hangup: a send to it still
+# fails the server.
+def test_a_send_to_a_client_that_left_fails_the_server():
+    talking = threading.Event()
+
+    sent: list[ConnectionError] = []
+
+    def talk(connection: RawConnection) -> None:
+        talking.set()
+        wait_for_hangup(connection)
+        try:
+            connection.sendall(b"late")
+        except ConnectionError as error:
+            sent.append(error)
+            raise
+
+    with pytest.raises(ConnectionError) as caught, tcp_server(talk) as url:
+        _say(url, b"", talking, "reset")
+    assert sent == [caught.value]
+
+
+@_every_departure
+def test_a_client_that_leaves_where_the_server_awaits_an_event_fails_it(
+    departure: _Departure,
+):
+    talking = threading.Event()
+
+    def talk(connection: RawConnection) -> None:
+        talking.set()
+        _ = _Peer(connection).event()
+
+    with (
+        pytest.raises(
+            AssertionError,
+            match=rf"hung up \({departure}\) where the server awaited an event",
+        ),
+        tcp_server(talk) as url,
+    ):
+        _say(url, b"", talking, departure)
+
+
+# Sends `data` and, once the server sets `talking`, leaves in the form
+# `departure` names.
+def _say(
+    url: str, data: bytes, talking: threading.Event, departure: _Departure = "EOF"
+) -> None:
     with socket.create_connection(server_address(url)) as connection:
         connection.sendall(data)
         assert talking.wait(_STEP_TIMEOUT)
+        if departure == "reset":
+            reset_on_close(connection)
 
 
 # --- the types -----------------------------------------------------------
@@ -436,9 +543,9 @@ def test_a_connection_broken_before_the_response_head_is_a_transport_error(
 def test_a_connection_reset_before_the_response_head_is_a_transport_error(
     mode: _Mode, operation: _Operation
 ):
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         read_request(connection)
-        reset_on_close(connection)
+        connection.reset_on_close()
 
     with tcp_server(talk) as url:
         error = _failure(mode, operation, url)
@@ -486,7 +593,7 @@ def test_a_scheme_that_is_not_http_is_a_wrong_call(mode: _Mode, operation: _Oper
 def test_a_header_http_does_not_allow_is_a_wrong_call(
     mode: _Mode, operation: _Operation
 ):
-    with tcp_server(_wait_for_hangup) as url:
+    with tcp_server(wait_for_hangup) as url:
         error = _failure(mode, operation, url, {"headers": {"X-Bad": "one\ntwo"}})
     assert type(error) is ValueError
     assert "headers" in str(error)
@@ -690,13 +797,13 @@ def test_a_stream_cut_short_is_interrupted(mode: _Mode, events: bytes):
 def test_a_stream_reset_is_interrupted(mode: _Mode, events: bytes):
     head_read = threading.Event()
 
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         read_request(connection)
         connection.sendall(_event_stream(events, missing=10))
         # The head has to be read before the reset drops what was not.
         read = head_read.wait(_STEP_TIMEOUT)
         assert read, "The client never got through the response head"
-        reset_on_close(connection)
+        connection.reset_on_close()
 
     with tcp_server(talk) as url:
         error = _failure(mode, "graphql-sse", url, body=head_read.set)
@@ -911,7 +1018,7 @@ def _limited_failure(
 def test_connect_timeout_ends_the_wait_for_a_connection(
     mode: _Mode, operation: _Operation, level: _Level
 ):
-    with tcp_server(_wait_for_hangup) as url:
+    with tcp_server(wait_for_hangup) as url:
         error = _limited_failure(
             mode,
             operation,
@@ -927,7 +1034,7 @@ def test_connect_timeout_ends_the_wait_for_a_connection(
 @_every_mode
 @_every_operation
 def test_timeout_ends_the_wait_for_a_tunnel(mode: _Mode, operation: _Operation):
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         read_request(connection)
         time.sleep(_SILENCE)
         connection.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -951,10 +1058,10 @@ def test_connect_timeout_ends_the_wait_for_a_place_in_the_pool(level: _Level):
     of_client, of_operation = _at(level, {"connect_timeout": _LIMIT})
     of_client["httpx_options"] = {"limits": httpx2.Limits(max_connections=1)}
 
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         read_request(connection)
         connection.sendall(_event_stream(b"", missing=10))
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         client = GQLClient(
@@ -984,16 +1091,16 @@ def test_connect_timeout_ends_the_wait_for_a_place_in_the_pool(level: _Level):
 def test_timeout_ends_the_wait_for_the_response_head(
     mode: _Mode, operation: _Operation, level: _Level
 ):
-    with tcp_server(_wait_for_hangup) as url:
+    with tcp_server(wait_for_hangup) as url:
         error = _limited_failure(mode, operation, url, level, {"timeout": _LIMIT})
     _assert_transport_error(error, httpx2.ReadTimeout)
 
 
-def _falling_silent(response: bytes) -> Callable[[socket.socket], None]:
-    def talk(connection: socket.socket) -> None:
+def _falling_silent(response: bytes) -> Callable[[RawConnection], None]:
+    def talk(connection: RawConnection) -> None:
         read_request(connection)
         connection.sendall(response)
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     return talk
 
@@ -1029,9 +1136,9 @@ def test_timeout_that_ends_the_wait_for_the_body_of_a_refusal_leaves_its_status(
 @_every_mode
 @_every_level
 def test_timeout_ends_the_wait_for_connection_ack(mode: _Mode, level: _Level):
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         _Peer(connection).accept()
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         error = _limited_failure(
@@ -1045,7 +1152,7 @@ def test_timeout_ends_the_wait_for_connection_ack(mode: _Mode, level: _Level):
 @_every_mode
 @_every_level
 def test_timeout_holds_for_each_wait_before_connection_ack(mode: _Mode, level: _Level):
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         peer.accept()
         peer.expect("connection_init")
@@ -1055,7 +1162,7 @@ def test_timeout_holds_for_each_wait_before_connection_ack(mode: _Mode, level: _
         peer.send(_message({"type": "connection_ack"}))
         peer.expect("subscribe")
         peer.send(*_COUNTED)
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         limits = GQLOperationOptions(timeout=_LIMIT)
@@ -1082,11 +1189,11 @@ def test_stream_idle_timeout_ends_the_silence_of_an_sse_stream(
 def test_stream_idle_timeout_ends_the_silence_of_a_websocket(
     mode: _Mode, level: _Level, messages: tuple[wsproto.events.Event, ...]
 ):
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         peer.acknowledge()
         peer.send(*messages)
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         error = _limited_failure(
@@ -1109,14 +1216,14 @@ def test_stream_idle_timeout_ends_the_silence_of_a_websocket(
 def test_control_frames_of_a_websocket_do_not_count_for_stream_idle_timeout(
     mode: _Mode,
 ):
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         peer.acknowledge()
         time.sleep(_LIMIT)
         peer.send(wsproto.events.Ping())
         time.sleep(_LIMIT * 1.5)
         peer.send(*_COUNTED)
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         error = _failure(
@@ -1132,14 +1239,14 @@ def test_heartbeats_of_an_sse_stream_count_for_stream_idle_timeout(mode: _Mode):
     end = _COUNTED_EVENTS
     beat = b": ping\n\n"
 
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         read_request(connection)
         connection.sendall(_event_stream(b"", missing=4 * len(beat) + len(end)))
         for _ in range(4):
             time.sleep(_STEP)
             connection.sendall(beat)
         connection.sendall(end)
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         options = GQLClientOptions(stream_idle_timeout=_LIMIT)
@@ -1151,14 +1258,14 @@ def test_heartbeats_of_an_sse_stream_count_for_stream_idle_timeout(mode: _Mode):
 def test_heartbeats_of_a_websocket_count_for_stream_idle_timeout(
     mode: _Mode, beat: str
 ):
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         peer.acknowledge()
         for _ in range(4):
             time.sleep(_STEP)
             peer.send(_message({"type": beat}))
         peer.send(*_COUNTED)
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         options = GQLClientOptions(stream_idle_timeout=_LIMIT)
@@ -1169,12 +1276,12 @@ def test_heartbeats_of_a_websocket_count_for_stream_idle_timeout(
 # for as long before the stream goes on.
 def _slow_server(
     operation: _Operation, *, opening: bool, stream: bool
-) -> Callable[[socket.socket], None]:
+) -> Callable[[RawConnection], None]:
     def wait(applies: bool) -> None:
         if applies:
             time.sleep(_SILENCE)
 
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         if operation == "graphql-transport-ws":
             peer = _Peer(connection)
             peer.accept()
@@ -1184,7 +1291,7 @@ def _slow_server(
             peer.expect("subscribe")
             wait(stream)
             peer.send(*_COUNTED)
-            _wait_for_hangup(connection)
+            wait_for_hangup(connection)
             return
         read_request(connection)
         wait(opening)
@@ -1194,7 +1301,7 @@ def _slow_server(
         connection.sendall(_event_stream(b"", missing=len(_COUNTED_EVENTS)))
         wait(stream)
         connection.sendall(_COUNTED_EVENTS)
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     return talk
 
@@ -1252,7 +1359,7 @@ _every_route = pytest.mark.parametrize("route", ["redirect", "proxy"])
 # The URL and the settings with which a client reaches `answer`.
 @contextmanager
 def _routed(
-    route: _Route, answer: Callable[[socket.socket], None]
+    route: _Route, answer: Callable[[RawConnection], None]
 ) -> Generator[tuple[str, dict[str, object]]]:
     if route == "proxy":
         with tcp_server(answer) as proxy:
@@ -1420,7 +1527,7 @@ _ENDS: tuple[_End, ...] = (
 def _end_with(peer: _Peer, end: _End, reason: str) -> None:
     if end != "no-close":
         peer.send(close=_close(end, reason))
-        _wait_for_hangup(peer.connection)
+        wait_for_hangup(peer.connection)
 
 
 @_every_mode
@@ -1432,7 +1539,7 @@ def test_the_end_of_a_connection_is_judged_by_its_code(
     # A close without a code cannot carry a reason either.
     reason = "gone" if end in {1011, 4403} else ""
 
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         if moment == "before-ack":
             peer.accept()
@@ -1450,11 +1557,11 @@ def test_the_end_of_a_connection_is_judged_by_its_code(
 @_every_mode
 @pytest.mark.parametrize("code", [3999, 4000, 4999, 5000])
 def test_the_codes_from_4000_to_4999_refuse(mode: _Mode, code: int):
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         peer.acknowledge()
         peer.send(close=_close(code))
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url)
@@ -1474,8 +1581,8 @@ _ENDINGS: tuple[_Ending, ...] = ("complete", "error")
 # open on this side until `let_go`.
 def _keeping_quiet(
     ending: _Ending, let_go: threading.Event
-) -> Callable[[socket.socket], None]:
-    def talk(connection: socket.socket) -> None:
+) -> Callable[[RawConnection], None]:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         peer.acknowledge()
         if ending == "complete":
@@ -1483,7 +1590,7 @@ def _keeping_quiet(
         close = peer.event()
         assert isinstance(close, wsproto.events.CloseConnection)
         assert close.code == CloseReason.NORMAL_CLOSURE
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
         let_go.wait()
 
     return talk
@@ -1577,11 +1684,11 @@ def test_a_close_by_a_target_app_is_judged_by_its_code(moment: str, code: int):
 
 @_every_mode
 def test_a_message_over_the_size_limit_is_a_protocol_error(mode: _Mode):
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         peer.acknowledge()
         peer.send(_message({"type": "next", "payload": "x" * 100_000}))
-        _wait_for_hangup_or_reset(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url)
@@ -1617,7 +1724,7 @@ def test_an_end_found_when_subscribing_is_judged_by_its_code(mode: _Mode, end: _
                 last_word_sent.wait()
             super().model_post_init(context)
 
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         nonlocal arrived
         peer = _Peer(connection)
         peer.accept()
@@ -1627,12 +1734,11 @@ def test_an_end_found_when_subscribing_is_judged_by_its_code(mode: _Mode, end: _
             sent.append(_message({"type": "pong"}))
         if end == "no-close":
             peer.send(*sent)
-            connection.shutdown(socket.SHUT_WR)
+            connection.shutdown_write()
         else:
             peer.send(*sent, close=_close(end, reason))
         last_word_sent.set()
-        while chunk := connection.recv(65536):
-            arrived += chunk
+        arrived = b"".join(connection.receive_until_hangup())
 
     with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url, model_base=_Reader)
@@ -1646,7 +1752,7 @@ def test_an_end_found_when_subscribing_is_judged_by_its_code(mode: _Mode, end: _
 
 @_every_mode
 def test_messages_before_a_close_are_read_though_a_ping_goes_unanswered(mode: _Mode):
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         peer.acknowledge()
         peer.send(
@@ -1655,7 +1761,7 @@ def test_messages_before_a_close_are_read_though_a_ping_goes_unanswered(mode: _M
             _message({"type": "complete"}),
             close=_close(1000),
         )
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         assert _call(mode, "graphql-transport-ws", url, model_base=_SlowReader) == [1]
@@ -1696,7 +1802,7 @@ def test_a_write_that_fails_is_a_broken_connection(
     monkeypatch.setattr(WebSocketSession, "send_json", send)
     monkeypatch.setattr(AsyncWebSocketSession, "send_json", send_async)
 
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         peer.accept()
         if message_type != "connection_init":
@@ -1705,7 +1811,7 @@ def test_a_write_that_fails_is_a_broken_connection(
         if message_type == "pong":
             peer.expect("subscribe")
             peer.send(_message({"type": "ping"}))
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url)
@@ -1766,7 +1872,7 @@ def test_a_message_that_breaks_the_protocol_is_a_protocol_error(
 ):
     message, cause = {**_BAD_MESSAGES, **_BAD_STREAM_MESSAGES}[name]
 
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         if moment == "before-ack":
             peer.accept()
@@ -1774,7 +1880,7 @@ def test_a_message_that_breaks_the_protocol_is_a_protocol_error(
         else:
             peer.acknowledge()
         peer.send(message)
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url)
@@ -1787,12 +1893,12 @@ def test_a_message_that_breaks_the_protocol_is_a_protocol_error(
 def test_the_limit_of_messages_before_connection_ack_is_named_as_the_clients(
     mode: _Mode,
 ):
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         peer.accept()
         peer.expect("connection_init")
         peer.send(*[_message({"type": "pong"})] * 16)
-        _wait_for_hangup(connection)
+        wait_for_hangup(connection)
 
     with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url)
@@ -2141,13 +2247,13 @@ def test_a_setting_that_httpx2_refuses_stays_its_exception(
 # A server that leaves a message the caller does not read -- which holds up the
 # reading side of the session -- and is gone when the keepalive ping goes out:
 # the only thing to notice is the ping's own write.
-def _talk_then_vanish(vanish: threading.Event) -> Callable[[socket.socket], None]:
-    def talk(connection: socket.socket) -> None:
+def _talk_then_vanish(vanish: threading.Event) -> Callable[[RawConnection], None]:
+    def talk(connection: RawConnection) -> None:
         peer = _Peer(connection)
         peer.acknowledge()
         peer.send(_message({"type": "next", "payload": {"data": {"counter": 1}}}))
         assert vanish.wait(_STEP_TIMEOUT)
-        reset_on_close(connection)
+        connection.reset_on_close()
 
     return talk
 
@@ -2237,7 +2343,7 @@ async def _run_readme_retry(answers: list[bytes]) -> tuple[int | Exception, int]
     left = list(answers)
     delays: list[float] = []
 
-    def talk(connection: socket.socket) -> None:
+    def talk(connection: RawConnection) -> None:
         _answering(left.pop(0))(connection)
 
     class Operation:

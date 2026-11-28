@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import importlib
 import json
 import os
@@ -691,10 +692,16 @@ _RAW_STEP_TIMEOUT = 10
 # hands of `talk` until it returns. What fails the server fails the test that
 # owns it: left in its thread, pytest would pin it on whatever test runs then.
 # A server still talking `finish_within` seconds after the test fails the test
-# as well.
+# as well, and so does a read that waits on the client for `step_timeout`
+# seconds. A client that leaves, in either form `RawConnection.receive` names,
+# has hung up: the server fails on it only where it awaited more of the
+# client. Any other broken connection, a send included, fails the test too.
 @contextmanager
 def tcp_server(
-    talk: Callable[[socket.socket], None], *, finish_within: float = _RAW_STEP_TIMEOUT
+    talk: Callable[["RawConnection"], None],
+    *,
+    step_timeout: float = _RAW_STEP_TIMEOUT,
+    finish_within: float = _RAW_STEP_TIMEOUT,
 ) -> Generator[str]:
     # Closing `stop` wakes the server as soon as the test ends, instead of on
     # the next tick of a polling accept. The server owns `stopped`: a server
@@ -709,9 +716,9 @@ def tcp_server(
                 selector.register(stopped, selectors.EVENT_READ)
                 while all(key.fileobj is listener for key, _ in selector.select()):
                     connection = listener.accept()[0]
-                    connection.settimeout(_RAW_STEP_TIMEOUT)
                     with connection:
-                        talk(connection)
+                        connection.settimeout(step_timeout)
+                        talk(RawConnection(connection))
 
         executor = ThreadPoolExecutor(max_workers=1)
         served = executor.submit(serve)
@@ -731,31 +738,83 @@ def tcp_server(
 _CONTENT_LENGTH = re.compile(rb"content-length: (\d+)", re.IGNORECASE)
 
 
+# The client of a raw server is gone; the message says how.
+class HungUpError(Exception):
+    pass
+
+
+# The server's end of a raw connection. The socket is private, so a scenario
+# reads only through `receive` and `receive_until_hangup`, the two reads that
+# know both forms in which a client leaves.
+class RawConnection:
+    def __init__(self, connection: socket.socket) -> None:
+        self._socket = connection
+
+    # What the client sends next, or `HungUpError` naming how it left. A client
+    # leaves with a FIN or with a reset: a close with bytes of the server
+    # unread, or bytes the server sends after the close, draw a reset, and on
+    # macOS a reset that arrives before the FIN is read hides it. A client
+    # under test does not pick which of the two the server sees -- the platform
+    # and the timing do -- so both are the one departure.
+    def receive(self) -> bytes:
+        try:
+            data = self._socket.recv(65536)
+        except ConnectionResetError as error:
+            msg = "reset"
+            raise HungUpError(msg) from error
+        if not data:
+            msg = "EOF"
+            raise HungUpError(msg)
+        return data
+
+    # What the client sends until it leaves, in either form.
+    def receive_until_hangup(self) -> Iterator[bytes]:
+        with contextlib.suppress(HungUpError):
+            while True:
+                yield self.receive()
+
+    def sendall(self, data: bytes) -> None:
+        self._socket.sendall(data)
+
+    def shutdown_write(self) -> None:
+        self._socket.shutdown(socket.SHUT_WR)
+
+    def reset_on_close(self) -> None:
+        reset_on_close(self._socket)
+
+
+def wait_for_hangup(connection: RawConnection) -> None:
+    for _ in connection.receive_until_hangup():
+        pass
+
+
 # Reads one HTTP request off a raw server connection: the head, then as much
 # body as `Content-Length` announces -- none without it, as the clients under
 # test never stream a request body. A client that hangs up before the request
 # is complete fails the server.
-def read_request(connection: socket.socket) -> None:
+def read_request(connection: RawConnection) -> None:
     data = b""
-    while b"\r\n\r\n" not in data:
-        data += _receive(connection, data)
-    head, _, body = data.partition(b"\r\n\r\n")
+    try:
+        while b"\r\n\r\n" not in data:
+            data += connection.receive()
+        end = _request_end(data)
+        while len(data) < end:
+            data += connection.receive()
+    except HungUpError as hung_up:
+        msg = f"The client hung up ({hung_up}) in the middle of its request: {data!r}"
+        raise AssertionError(msg) from hung_up
+
+
+# Where the request whose head opens `data` ends: past the head, as much body
+# as `Content-Length` announces -- none without it.
+def _request_end(data: bytes) -> int:
+    head, separator, _ = data.partition(b"\r\n\r\n")
     match = _CONTENT_LENGTH.search(head)
-    length = int(match.group(1)) if match else 0
-    while len(body) < length:
-        body += _receive(connection, data + body)
+    return len(head) + len(separator) + (int(match.group(1)) if match else 0)
 
 
-def _receive(connection: socket.socket, received: bytes) -> bytes:
-    data = connection.recv(65536)
-    if not data:
-        msg = f"The client hung up in the middle of its request: {received!r}"
-        raise AssertionError(msg)
-    return data
-
-
-# SO_LINGER with a zero timeout makes the close that `tcp_server` gives every
-# connection send RST instead of FIN.
+# SO_LINGER with a zero timeout makes the close of `connection` send RST
+# instead of FIN.
 def reset_on_close(connection: socket.socket) -> None:
     connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
 
