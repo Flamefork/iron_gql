@@ -3,6 +3,9 @@ import importlib
 import json
 import os
 import re
+import selectors
+import socket
+import struct
 import subprocess
 import sys
 import textwrap
@@ -12,6 +15,7 @@ from collections.abc import Coroutine
 from collections.abc import Generator
 from collections.abc import Iterator
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -676,6 +680,84 @@ _ADDRESS = pydantic.TypeAdapter(tuple[str, int])
 def server_address(base_url: str) -> tuple[str, int]:
     url = urlsplit(base_url)
     return _ADDRESS.validate_python((url.hostname, url.port))
+
+
+# Long enough for any healthy step of a raw server, short enough to fail
+# before pytest does.
+_RAW_STEP_TIMEOUT = 10
+
+
+# A server that talks raw bytes: connections one after another, each in the
+# hands of `talk` until it returns. What fails the server fails the test that
+# owns it: left in its thread, pytest would pin it on whatever test runs then.
+# A server still talking `finish_within` seconds after the test fails the test
+# as well.
+@contextmanager
+def tcp_server(
+    talk: Callable[[socket.socket], None], *, finish_within: float = _RAW_STEP_TIMEOUT
+) -> Generator[str]:
+    # Closing `stop` wakes the server as soon as the test ends, instead of on
+    # the next tick of a polling accept. The server owns `stopped`: a server
+    # still talking after its test must still see it once it is done.
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        host, port = _ADDRESS.validate_python(listener.getsockname())
+        stop, stopped = socket.socketpair()
+
+        def serve() -> None:
+            with stopped, selectors.DefaultSelector() as selector:
+                selector.register(listener, selectors.EVENT_READ)
+                selector.register(stopped, selectors.EVENT_READ)
+                while all(key.fileobj is listener for key, _ in selector.select()):
+                    connection = listener.accept()[0]
+                    connection.settimeout(_RAW_STEP_TIMEOUT)
+                    with connection:
+                        talk(connection)
+
+        executor = ThreadPoolExecutor(max_workers=1)
+        served = executor.submit(serve)
+        executor.shutdown(wait=False)
+        try:
+            yield f"http://{host}:{port}/graphql"
+        finally:
+            stop.close()
+            try:
+                failure = served.exception(finish_within)
+            except TimeoutError:
+                pytest.fail(f"The server still talks {finish_within} s after the test")
+            if failure is not None:
+                raise failure
+
+
+_CONTENT_LENGTH = re.compile(rb"content-length: (\d+)", re.IGNORECASE)
+
+
+# Reads one HTTP request off a raw server connection: the head, then as much
+# body as `Content-Length` announces -- none without it, as the clients under
+# test never stream a request body. A client that hangs up before the request
+# is complete fails the server.
+def read_request(connection: socket.socket) -> None:
+    data = b""
+    while b"\r\n\r\n" not in data:
+        data += _receive(connection, data)
+    head, _, body = data.partition(b"\r\n\r\n")
+    match = _CONTENT_LENGTH.search(head)
+    length = int(match.group(1)) if match else 0
+    while len(body) < length:
+        body += _receive(connection, data + body)
+
+
+def _receive(connection: socket.socket, received: bytes) -> bytes:
+    data = connection.recv(65536)
+    if not data:
+        msg = f"The client hung up in the middle of its request: {received!r}"
+        raise AssertionError(msg)
+    return data
+
+
+# SO_LINGER with a zero timeout makes the close that `tcp_server` gives every
+# connection send RST instead of FIN.
+def reset_on_close(connection: socket.socket) -> None:
+    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
 
 
 # A fresh interpreter, so what it prints at exit is its own and how it exits is

@@ -18,7 +18,6 @@ import time
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Generator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -66,10 +65,13 @@ from iron_gql.testing.ws import accept_graphql_ws
 from tests.conftest import accept_graphql_sse
 from tests.conftest import make_sse_subscription_app
 from tests.conftest import make_subscription_app
+from tests.conftest import read_request
 from tests.conftest import readme_block
+from tests.conftest import reset_on_close
 from tests.conftest import run_async
 from tests.conftest import run_child
 from tests.conftest import server_address
+from tests.conftest import tcp_server
 
 type _Mode = Literal["async", "sync"]
 type _Operation = Literal["query", "graphql-sse", "graphql-transport-ws"]
@@ -208,57 +210,6 @@ def _in_process_failure(
 _SOCKET_ADDRESS = pydantic.TypeAdapter(tuple[str, int])
 
 
-# A server that talks raw bytes: connections one after another, each in the
-# hands of `talk` until it returns. What fails the server fails the test that
-# owns it: left in its thread, pytest would pin it on whatever test runs then.
-@contextmanager
-def _tcp_server(
-    talk: Callable[[socket.socket], None], *, finish_within: float = _STEP_TIMEOUT
-) -> Generator[str]:
-    stopped = threading.Event()
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        listener.settimeout(0.05)
-        _host, port = _SOCKET_ADDRESS.validate_python(listener.getsockname())
-
-        def serve() -> None:
-            while not stopped.is_set():
-                try:
-                    connection = listener.accept()[0]
-                except TimeoutError:
-                    continue
-                connection.settimeout(_STEP_TIMEOUT)
-                with connection:
-                    talk(connection)
-
-        executor = ThreadPoolExecutor(max_workers=1)
-        served = executor.submit(serve)
-        executor.shutdown(wait=False)
-        try:
-            yield f"http://127.0.0.1:{port}/graphql"
-        finally:
-            stopped.set()
-            try:
-                failure = served.exception(finish_within)
-            except TimeoutError:
-                pytest.fail(f"The server still talks {finish_within} s after the test")
-            if failure is not None:
-                raise failure
-
-
-_CONTENT_LENGTH = re.compile(rb"content-length: (\d+)", re.IGNORECASE)
-
-
-def _read_request(connection: socket.socket) -> None:
-    data = b""
-    while b"\r\n\r\n" not in data:
-        data += connection.recv(65536)
-    head, _, body = data.partition(b"\r\n\r\n")
-    match = _CONTENT_LENGTH.search(head)
-    length = int(match.group(1)) if match else 0
-    while len(body) < length:
-        body += connection.recv(65536)
-
-
 def _wait_for_hangup(connection: socket.socket) -> None:
     while connection.recv(65536):
         pass
@@ -270,14 +221,9 @@ def _wait_for_hangup_or_reset(connection: socket.socket) -> None:
         _wait_for_hangup(connection)
 
 
-def _reset(connection: socket.socket) -> None:
-    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-    connection.close()
-
-
 def _answering(response: bytes) -> Callable[[socket.socket], None]:
     def talk(connection: socket.socket) -> None:
-        _read_request(connection)
+        read_request(connection)
         connection.sendall(response)
 
     return talk
@@ -365,27 +311,58 @@ def test_a_failure_of_the_test_server_fails_its_test(failure: Exception):
         connection.recv(65536)
         raise failure
 
-    with pytest.raises(type(failure)) as caught, _tcp_server(talk) as url:
+    with pytest.raises(type(failure)) as caught, tcp_server(talk) as url:
         _say(url, b"hello", talking)
     assert caught.value is failure
 
 
+# Once it is done talking, the late server stops: its thread would otherwise
+# hold the interpreter at exit.
 def test_a_test_server_still_talking_after_its_test_fails_it():
     talking = threading.Event()
     let_go = threading.Event()
+    servers: list[threading.Thread] = []
 
     def talk(_connection: socket.socket) -> None:
+        servers.append(threading.current_thread())
         talking.set()
         let_go.wait()
 
     try:
         with (
             pytest.raises(pytest.fail.Exception, match="still talks"),
-            _tcp_server(talk, finish_within=_STEP) as url,
+            tcp_server(talk, finish_within=_STEP) as url,
         ):
             _say(url, b"hello", talking)
     finally:
         let_go.set()
+    [server] = servers
+    server.join(_STEP_TIMEOUT)
+    assert not server.is_alive()
+
+
+# A client that hangs up before its request is complete fails the server that
+# reads it, instead of spinning it on the closed connection.
+@pytest.mark.parametrize(
+    "request_part",
+    [
+        b"POST /graphql HTTP/1.1\r\n",
+        b"POST /graphql HTTP/1.1\r\nContent-Length: 9\r\n\r\n{}",
+    ],
+    ids=["head", "body"],
+)
+def test_a_request_cut_short_fails_the_server_reading_it(request_part: bytes):
+    talking = threading.Event()
+
+    def talk(connection: socket.socket) -> None:
+        talking.set()
+        read_request(connection)
+
+    with (
+        pytest.raises(AssertionError, match="hung up in the middle of its request"),
+        tcp_server(talk) as url,
+    ):
+        _say(url, request_part, talking)
 
 
 # Sends `data` and returns once the server has the connection in hand.
@@ -420,7 +397,7 @@ def test_error_types_form_the_tree_of_the_model():
 @_every_mode
 def test_an_error_with_an_empty_message_still_has_a_text(mode: _Mode):
     body = b'{"errors": [{"message": "", "path": ["counter"]}]}'
-    with _tcp_server(_answering(_response(200, body))) as url:
+    with tcp_server(_answering(_response(200, body))) as url:
         error = _failure(mode, "query", url)
     assert isinstance(error, GraphQLResponseError)
     assert error.errors == [{"message": "", "path": ["counter"]}]
@@ -449,7 +426,7 @@ def test_a_refused_connection_is_a_transport_error(mode: _Mode, operation: _Oper
 def test_a_connection_broken_before_the_response_head_is_a_transport_error(
     mode: _Mode, operation: _Operation, answer: bytes
 ):
-    with _tcp_server(_answering(answer)) as url:
+    with tcp_server(_answering(answer)) as url:
         error = _failure(mode, operation, url)
     _assert_transport_error(error, httpx2.RemoteProtocolError)
 
@@ -460,10 +437,10 @@ def test_a_connection_reset_before_the_response_head_is_a_transport_error(
     mode: _Mode, operation: _Operation
 ):
     def talk(connection: socket.socket) -> None:
-        _read_request(connection)
-        _reset(connection)
+        read_request(connection)
+        reset_on_close(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         error = _failure(mode, operation, url)
     _assert_transport_error(error, httpx2.ReadError)
 
@@ -473,7 +450,7 @@ def test_a_connection_reset_before_the_response_head_is_a_transport_error(
 def test_a_proxy_that_refuses_is_a_transport_error(mode: _Mode, operation: _Operation):
     # An https URL makes the client ask the proxy for a tunnel.
     refusal = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
-    with _tcp_server(_answering(refusal)) as proxy:
+    with tcp_server(_answering(refusal)) as proxy:
         error = _failure(
             mode,
             operation,
@@ -487,7 +464,7 @@ def test_a_proxy_that_refuses_is_a_transport_error(mode: _Mode, operation: _Oper
 @_http_operations
 def test_a_2xx_body_cut_short_is_a_transport_error(mode: _Mode, operation: _Operation):
     response = _response(200, b'{"data":', missing=10)
-    with _tcp_server(_answering(response)) as url:
+    with tcp_server(_answering(response)) as url:
         error = _failure(mode, operation, url)
     _assert_transport_error(error, httpx2.RemoteProtocolError)
 
@@ -509,7 +486,7 @@ def test_a_scheme_that_is_not_http_is_a_wrong_call(mode: _Mode, operation: _Oper
 def test_a_header_http_does_not_allow_is_a_wrong_call(
     mode: _Mode, operation: _Operation
 ):
-    with _tcp_server(_wait_for_hangup) as url:
+    with tcp_server(_wait_for_hangup) as url:
         error = _failure(mode, operation, url, {"headers": {"X-Bad": "one\ntwo"}})
     assert type(error) is ValueError
     assert "headers" in str(error)
@@ -529,7 +506,7 @@ def test_a_503_and_a_401_with_the_same_errors_differ_by_their_status(
 ):
     statuses: list[int | None] = []
     for status in (503, 401):
-        with _tcp_server(_answering(_response(status, _REFUSAL))) as url:
+        with tcp_server(_answering(_response(status, _REFUSAL))) as url:
             error = _failure(mode, operation, url)
         assert isinstance(error, GraphQLResponseError)
         assert error.errors == [{"message": "unavailable"}]
@@ -546,7 +523,7 @@ def test_a_refusal_with_a_body_cut_short_is_its_status(
     mode: _Mode, operation: _Operation, status: int
 ):
     response = _response(status, _REFUSAL, "Location: /elsewhere", missing=10)
-    with _tcp_server(_answering(response)) as url:
+    with tcp_server(_answering(response)) as url:
         error = _failure(mode, operation, url)
     assert isinstance(error, HTTPResponseError)
     assert error.status_code == error.response.status_code == status
@@ -570,7 +547,7 @@ def test_a_redirect_to_no_url_that_is_not_followed_is_its_status(
     mode: _Mode, operation: _Operation, status: int, options: GQLClientOptions
 ):
     response = _response(status, _REFUSAL, "Location: http://testserver:port/")
-    with _tcp_server(_answering(response)) as url:
+    with tcp_server(_answering(response)) as url:
         error = _failure(mode, operation, url, options)
     assert isinstance(error, HTTPResponseError)
     assert error.status_code == error.response.status_code == status
@@ -585,7 +562,7 @@ def test_following_a_redirect_to_no_url_is_a_transport_error(
 ):
     response = _response(status, _REFUSAL, "Location: http://testserver:port/")
     options = GQLClientOptions(httpx_options={"follow_redirects": True})
-    with _tcp_server(_answering(response)) as url:
+    with tcp_server(_answering(response)) as url:
         error = _failure(mode, operation, url, options)
     _assert_transport_error(error, httpx2.RemoteProtocolError)
 
@@ -606,7 +583,7 @@ def test_a_3xx_that_httpx2_never_follows_is_its_status(
     headers: list[str],
 ):
     options = GQLClientOptions(httpx_options={"follow_redirects": follow_redirects})
-    with _tcp_server(_answering(_response(status, b"", *headers))) as url:
+    with tcp_server(_answering(_response(status, b"", *headers))) as url:
         error = _failure(mode, operation, url, options)
     assert isinstance(error, HTTPResponseError)
     assert error.status_code == status
@@ -620,7 +597,7 @@ def test_a_refusal_with_a_body_that_does_not_decode_is_its_status(
     mode: _Mode, operation: _Operation
 ):
     response = _response(503, b"not gzip", "Content-Encoding: gzip")
-    with _tcp_server(_answering(response)) as url:
+    with tcp_server(_answering(response)) as url:
         error = _failure(mode, operation, url)
     assert isinstance(error, HTTPResponseError)
     assert error.status_code == 503
@@ -633,7 +610,7 @@ def test_a_2xx_body_that_does_not_decode_is_a_protocol_error(
     mode: _Mode, operation: _Operation
 ):
     response = _response(200, b"not gzip", "Content-Encoding: gzip")
-    with _tcp_server(_answering(response)) as url:
+    with tcp_server(_answering(response)) as url:
         error = _failure(mode, operation, url)
     assert isinstance(error, ResponseProtocolError)
     assert error.status_code == 200
@@ -645,7 +622,7 @@ def test_a_2xx_body_that_does_not_decode_is_a_protocol_error(
 def test_a_status_of_no_class_is_an_http_response_error(
     mode: _Mode, operation: _Operation
 ):
-    with _tcp_server(_answering(_response(799, _REFUSAL))) as url:
+    with tcp_server(_answering(_response(799, _REFUSAL))) as url:
         error = _failure(mode, operation, url)
     assert isinstance(error, HTTPResponseError)
     assert error.status_code == 799
@@ -659,7 +636,7 @@ def test_too_many_redirects_are_a_protocol_error(mode: _Mode, operation: _Operat
     options = GQLClientOptions(
         httpx_options={"follow_redirects": True, "max_redirects": 2}
     )
-    with _tcp_server(_answering(response)) as url:
+    with tcp_server(_answering(response)) as url:
         error = _failure(mode, operation, url, options)
     assert isinstance(error, ResponseProtocolError)
     assert error.status_code is None
@@ -672,7 +649,7 @@ def test_too_many_redirects_are_a_protocol_error(mode: _Mode, operation: _Operat
 def test_a_malformed_2xx_body_keeps_its_diagnosis_as_the_cause(
     mode: _Mode, operation: _Operation, body: bytes
 ):
-    with _tcp_server(_answering(_response(200, body))) as url:
+    with tcp_server(_answering(_response(200, body))) as url:
         error = _failure(mode, operation, url)
     assert isinstance(error, ResponseProtocolError)
     assert isinstance(error.__cause__, pydantic.ValidationError)
@@ -693,7 +670,7 @@ _NEXT = b'event: next\ndata: {"data": {"counter": 1}}\n\n'
 @_every_mode
 @pytest.mark.parametrize("events", [b"", _NEXT])
 def test_a_stream_that_ends_without_complete_is_interrupted(mode: _Mode, events: bytes):
-    with _tcp_server(_answering(_event_stream(events))) as url:
+    with tcp_server(_answering(_event_stream(events))) as url:
         error = _failure(mode, "graphql-sse", url)
     assert isinstance(error, SubscriptionInterruptedError)
     assert error.__cause__ is None
@@ -702,7 +679,7 @@ def test_a_stream_that_ends_without_complete_is_interrupted(mode: _Mode, events:
 @_every_mode
 @pytest.mark.parametrize("events", [b"", _NEXT])
 def test_a_stream_cut_short_is_interrupted(mode: _Mode, events: bytes):
-    with _tcp_server(_answering(_event_stream(events, missing=10))) as url:
+    with tcp_server(_answering(_event_stream(events, missing=10))) as url:
         error = _failure(mode, "graphql-sse", url)
     assert isinstance(error, SubscriptionInterruptedError)
     assert isinstance(error.__cause__, httpx2.RemoteProtocolError)
@@ -711,15 +688,18 @@ def test_a_stream_cut_short_is_interrupted(mode: _Mode, events: bytes):
 @_every_mode
 @pytest.mark.parametrize("events", [b"", _NEXT])
 def test_a_stream_reset_is_interrupted(mode: _Mode, events: bytes):
+    head_read = threading.Event()
+
     def talk(connection: socket.socket) -> None:
-        _read_request(connection)
+        read_request(connection)
         connection.sendall(_event_stream(events, missing=10))
         # The head has to be read before the reset drops what was not.
-        time.sleep(0.2)
-        _reset(connection)
+        read = head_read.wait(_STEP_TIMEOUT)
+        assert read, "The client never got through the response head"
+        reset_on_close(connection)
 
-    with _tcp_server(talk) as url:
-        error = _failure(mode, "graphql-sse", url)
+    with tcp_server(talk) as url:
+        error = _failure(mode, "graphql-sse", url, body=head_read.set)
     assert isinstance(error, SubscriptionInterruptedError)
     assert isinstance(error.__cause__, httpx2.ReadError)
 
@@ -727,7 +707,7 @@ def test_a_stream_reset_is_interrupted(mode: _Mode, events: bytes):
 @_every_mode
 def test_a_stream_that_does_not_decode_is_a_protocol_error(mode: _Mode):
     stream = _event_stream(b"not gzip", "Content-Encoding: gzip")
-    with _tcp_server(_answering(stream)) as url:
+    with tcp_server(_answering(stream)) as url:
         error = _failure(mode, "graphql-sse", url)
     assert isinstance(error, ResponseProtocolError)
     assert error.status_code == 200
@@ -738,7 +718,7 @@ def test_a_stream_that_does_not_decode_is_a_protocol_error(mode: _Mode):
 def test_an_event_over_the_size_limit_is_a_protocol_error(mode: _Mode):
     event = b"event: next\ndata: " + b"x" * (1024 * 1024 + 1) + b"\n\n"
     stream = _event_stream(gzip.compress(event), "Content-Encoding: gzip")
-    with _tcp_server(_answering(stream)) as url:
+    with tcp_server(_answering(stream)) as url:
         error = _failure(mode, "graphql-sse", url)
     assert isinstance(error, ResponseProtocolError)
     assert error.status_code == 200
@@ -763,7 +743,7 @@ def test_an_event_that_breaks_the_protocol_is_a_protocol_error(
     mode: _Mode, event: bytes, cause: type[Exception] | None
 ):
     stream = _response(294, event, content_type="text/event-stream")
-    with _tcp_server(_answering(stream)) as url:
+    with tcp_server(_answering(stream)) as url:
         error = _failure(mode, "graphql-sse", url)
     assert isinstance(error, ResponseProtocolError)
     assert error.status_code == 294
@@ -776,7 +756,7 @@ def test_a_next_with_errors_has_the_status_of_its_stream(mode: _Mode):
     stream = _response(
         294, event % b'{"message": "revoked"}', content_type="text/event-stream"
     )
-    with _tcp_server(_answering(stream)) as url:
+    with tcp_server(_answering(stream)) as url:
         error = _failure(mode, "graphql-sse", url)
     assert isinstance(error, GraphQLResponseError)
     assert error.errors == [{"message": "revoked"}]
@@ -791,7 +771,7 @@ def test_empty_or_null_errors_beside_data_are_no_errors(
 ):
     payload: dict[str, object] = {"data": {"counter": 1}, "errors": no_errors}
     if operation == "query":
-        with _tcp_server(
+        with tcp_server(
             _answering(_response(200, json.dumps(payload).encode()))
         ) as url:
             assert _call(mode, operation, url) == [1]
@@ -831,7 +811,7 @@ def test_data_that_does_not_fit_the_model_is_a_validation_error(
 @pytest.mark.parametrize("status", [200, 302, 400, 403, 503])
 def test_a_refused_upgrade_is_an_http_response_error(mode: _Mode, status: int):
     response = _response(status, _REFUSAL, "Location: /elsewhere")
-    with _tcp_server(_answering(response)) as url:
+    with tcp_server(_answering(response)) as url:
         error = _failure(mode, "graphql-transport-ws", url)
     assert isinstance(error, HTTPResponseError)
     assert error.status_code == error.response.status_code == status
@@ -931,7 +911,7 @@ def _limited_failure(
 def test_connect_timeout_ends_the_wait_for_a_connection(
     mode: _Mode, operation: _Operation, level: _Level
 ):
-    with _tcp_server(_wait_for_hangup) as url:
+    with tcp_server(_wait_for_hangup) as url:
         error = _limited_failure(
             mode,
             operation,
@@ -948,11 +928,11 @@ def test_connect_timeout_ends_the_wait_for_a_connection(
 @_every_operation
 def test_timeout_ends_the_wait_for_a_tunnel(mode: _Mode, operation: _Operation):
     def talk(connection: socket.socket) -> None:
-        _read_request(connection)
+        read_request(connection)
         time.sleep(_SILENCE)
         connection.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 
-    with _tcp_server(talk) as proxy:
+    with tcp_server(talk) as proxy:
         error = _failure(
             mode,
             operation,
@@ -972,11 +952,11 @@ def test_connect_timeout_ends_the_wait_for_a_place_in_the_pool(level: _Level):
     of_client["httpx_options"] = {"limits": httpx2.Limits(max_connections=1)}
 
     def talk(connection: socket.socket) -> None:
-        _read_request(connection)
+        read_request(connection)
         connection.sendall(_event_stream(b"", missing=10))
         _wait_for_hangup(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         client = GQLClient(
             base_url=url,
             subscription_protocol="graphql-sse",
@@ -1004,14 +984,14 @@ def test_connect_timeout_ends_the_wait_for_a_place_in_the_pool(level: _Level):
 def test_timeout_ends_the_wait_for_the_response_head(
     mode: _Mode, operation: _Operation, level: _Level
 ):
-    with _tcp_server(_wait_for_hangup) as url:
+    with tcp_server(_wait_for_hangup) as url:
         error = _limited_failure(mode, operation, url, level, {"timeout": _LIMIT})
     _assert_transport_error(error, httpx2.ReadTimeout)
 
 
 def _falling_silent(response: bytes) -> Callable[[socket.socket], None]:
     def talk(connection: socket.socket) -> None:
-        _read_request(connection)
+        read_request(connection)
         connection.sendall(response)
         _wait_for_hangup(connection)
 
@@ -1026,7 +1006,7 @@ def test_timeout_ends_the_wait_for_the_body(
     mode: _Mode, operation: _Operation, level: _Level
 ):
     response = _response(200, b'{"data":', missing=10)
-    with _tcp_server(_falling_silent(response)) as url:
+    with tcp_server(_falling_silent(response)) as url:
         error = _limited_failure(mode, operation, url, level, {"timeout": _LIMIT})
     _assert_transport_error(error, httpx2.ReadTimeout)
 
@@ -1039,7 +1019,7 @@ def test_timeout_that_ends_the_wait_for_the_body_of_a_refusal_leaves_its_status(
     mode: _Mode, operation: _Operation, level: _Level
 ):
     response = _response(503, _REFUSAL, missing=10, content_type="text/event-stream")
-    with _tcp_server(_falling_silent(response)) as url:
+    with tcp_server(_falling_silent(response)) as url:
         error = _limited_failure(mode, operation, url, level, {"timeout": _LIMIT})
     assert isinstance(error, HTTPResponseError)
     assert error.status_code == 503
@@ -1053,7 +1033,7 @@ def test_timeout_ends_the_wait_for_connection_ack(mode: _Mode, level: _Level):
         _Peer(connection).accept()
         _wait_for_hangup(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         error = _limited_failure(
             mode, "graphql-transport-ws", url, level, {"timeout": _LIMIT}
         )
@@ -1077,7 +1057,7 @@ def test_timeout_holds_for_each_wait_before_connection_ack(mode: _Mode, level: _
         peer.send(*_COUNTED)
         _wait_for_hangup(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         limits = GQLOperationOptions(timeout=_LIMIT)
         assert _limited(mode, "graphql-transport-ws", url, level, limits) == [1]
 
@@ -1088,7 +1068,7 @@ def test_timeout_holds_for_each_wait_before_connection_ack(mode: _Mode, level: _
 def test_stream_idle_timeout_ends_the_silence_of_an_sse_stream(
     mode: _Mode, level: _Level, events: bytes
 ):
-    with _tcp_server(_falling_silent(_event_stream(events, missing=10))) as url:
+    with tcp_server(_falling_silent(_event_stream(events, missing=10))) as url:
         error = _limited_failure(
             mode, "graphql-sse", url, level, {"stream_idle_timeout": _LIMIT}
         )
@@ -1108,7 +1088,7 @@ def test_stream_idle_timeout_ends_the_silence_of_a_websocket(
         peer.send(*messages)
         _wait_for_hangup(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         error = _limited_failure(
             mode,
             "graphql-transport-ws",
@@ -1138,7 +1118,7 @@ def test_control_frames_of_a_websocket_do_not_count_for_stream_idle_timeout(
         peer.send(*_COUNTED)
         _wait_for_hangup(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         error = _failure(
             mode, "graphql-transport-ws", url, {"stream_idle_timeout": _LIMIT * 2}
         )
@@ -1153,7 +1133,7 @@ def test_heartbeats_of_an_sse_stream_count_for_stream_idle_timeout(mode: _Mode):
     beat = b": ping\n\n"
 
     def talk(connection: socket.socket) -> None:
-        _read_request(connection)
+        read_request(connection)
         connection.sendall(_event_stream(b"", missing=4 * len(beat) + len(end)))
         for _ in range(4):
             time.sleep(_STEP)
@@ -1161,7 +1141,7 @@ def test_heartbeats_of_an_sse_stream_count_for_stream_idle_timeout(mode: _Mode):
         connection.sendall(end)
         _wait_for_hangup(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         options = GQLClientOptions(stream_idle_timeout=_LIMIT)
         assert _call(mode, "graphql-sse", url, options) == [1]
 
@@ -1180,7 +1160,7 @@ def test_heartbeats_of_a_websocket_count_for_stream_idle_timeout(
         peer.send(*_COUNTED)
         _wait_for_hangup(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         options = GQLClientOptions(stream_idle_timeout=_LIMIT)
         assert _call(mode, "graphql-transport-ws", url, options) == [1]
 
@@ -1206,7 +1186,7 @@ def _slow_server(
             peer.send(*_COUNTED)
             _wait_for_hangup(connection)
             return
-        _read_request(connection)
+        read_request(connection)
         wait(opening)
         if operation == "query":
             connection.sendall(_response(200, b'{"data": {"counter": 1}}'))
@@ -1227,7 +1207,7 @@ def test_stream_idle_timeout_does_not_end_the_wait_for_an_answer(
     mode: _Mode, operation: _Operation, level: _Level
 ):
     server = _slow_server(operation, opening=True, stream=False)
-    with _tcp_server(server) as url:
+    with tcp_server(server) as url:
         limits = GQLOperationOptions(stream_idle_timeout=_LIMIT)
         assert _limited(mode, operation, url, level, limits) == [1]
 
@@ -1239,7 +1219,7 @@ def test_timeout_does_not_end_the_silence_of_an_open_stream(
     mode: _Mode, operation: _Operation, level: _Level
 ):
     server = _slow_server(operation, opening=False, stream=True)
-    with _tcp_server(server) as url:
+    with tcp_server(server) as url:
         limits = GQLOperationOptions(timeout=_LIMIT, stream_idle_timeout=None)
         assert _limited(mode, operation, url, level, limits) == [1]
 
@@ -1251,7 +1231,7 @@ def test_an_operation_takes_away_the_limits_of_its_client(
     mode: _Mode, operation: _Operation
 ):
     server = _slow_server(operation, opening=True, stream=True)
-    with _tcp_server(server) as url:
+    with tcp_server(server) as url:
         counted = _call(
             mode,
             operation,
@@ -1275,13 +1255,13 @@ def _routed(
     route: _Route, answer: Callable[[socket.socket], None]
 ) -> Generator[tuple[str, dict[str, object]]]:
     if route == "proxy":
-        with _tcp_server(answer) as proxy:
+        with tcp_server(answer) as proxy:
             settings: dict[str, object] = {"proxy": proxy.removesuffix("/graphql")}
             yield "http://testserver.invalid/graphql", settings
         return
-    with _tcp_server(answer) as target:
+    with tcp_server(answer) as target:
         redirect = _response(307, b"", f"Location: {target}")
-        with _tcp_server(_answering(redirect)) as url:
+        with tcp_server(_answering(redirect)) as url:
             yield url, {"follow_redirects": True}
 
 
@@ -1323,7 +1303,7 @@ def test_limits_a_hook_puts_on_a_stream_are_left_alone(mode: _Mode):
         hook(request)
 
     hooks = {"request": [async_hook if mode == "async" else hook]}
-    with _tcp_server(_falling_silent(_event_stream(b"", missing=10))) as url:
+    with tcp_server(_falling_silent(_event_stream(b"", missing=10))) as url:
         options = GQLClientOptions(
             stream_idle_timeout=None, httpx_options={"event_hooks": hooks}
         )
@@ -1461,7 +1441,7 @@ def test_the_end_of_a_connection_is_judged_by_its_code(
             peer.acknowledge()
         _end_with(peer, end, reason)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url)
     _judge_end(error, end, subscribed=moment == "after-subscribe", reason=reason)
 
@@ -1476,7 +1456,7 @@ def test_the_codes_from_4000_to_4999_refuse(mode: _Mode, code: int):
         peer.send(close=_close(code))
         _wait_for_hangup(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url)
     if code in {4000, 4999}:
         assert isinstance(error, WebSocketClosedError)
@@ -1527,7 +1507,7 @@ def test_a_subscription_that_ends_hangs_up_on_a_server_that_keeps_quiet(
         time.sleep(_STEP)
         raise error
 
-    with _tcp_server(_keeping_quiet(ending, let_go)) as url:
+    with tcp_server(_keeping_quiet(ending, let_go)) as url:
         match ending:
             case "complete":
                 assert _call(mode, "graphql-transport-ws", url) == [1]
@@ -1568,7 +1548,7 @@ def test_a_sync_subscription_that_ends_lets_the_interpreter_exit(
     ending: _Ending, tmp_path: Path
 ):
     let_go = threading.Event()
-    with _tcp_server(_keeping_quiet(ending, let_go)) as url:
+    with tcp_server(_keeping_quiet(ending, let_go)) as url:
         script = _SUBSCRIBE_AND_EXIT.format(url=url, ending=ending, pause=_STEP)
         try:
             child = run_child(str(tmp_path), script, timeout=_STEP_TIMEOUT)
@@ -1603,7 +1583,7 @@ def test_a_message_over_the_size_limit_is_a_protocol_error(mode: _Mode):
         peer.send(_message({"type": "next", "payload": "x" * 100_000}))
         _wait_for_hangup_or_reset(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url)
     _judge_end(error, 1009, subscribed=True, reason="too big")
 
@@ -1654,7 +1634,7 @@ def test_an_end_found_when_subscribing_is_judged_by_its_code(mode: _Mode, end: _
         while chunk := connection.recv(65536):
             arrived += chunk
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url, model_base=_Reader)
     # A text frame opens with 0x81, a close frame with 0x88. A socket that is
     # gone without a close frame takes `subscribe` until the client learns of
@@ -1677,7 +1657,7 @@ def test_messages_before_a_close_are_read_though_a_ping_goes_unanswered(mode: _M
         )
         _wait_for_hangup(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         assert _call(mode, "graphql-transport-ws", url, model_base=_SlowReader) == [1]
 
 
@@ -1727,7 +1707,7 @@ def test_a_write_that_fails_is_a_broken_connection(
             peer.send(_message({"type": "ping"}))
         _wait_for_hangup(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url)
     assert type(error) is expected
     assert isinstance(error.__cause__, WebSocketNetworkError)
@@ -1796,7 +1776,7 @@ def test_a_message_that_breaks_the_protocol_is_a_protocol_error(
         peer.send(message)
         _wait_for_hangup(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url)
     assert type(error) is ResponseProtocolError
     assert error.status_code is None
@@ -1814,7 +1794,7 @@ def test_the_limit_of_messages_before_connection_ack_is_named_as_the_clients(
         peer.send(*[_message({"type": "pong"})] * 16)
         _wait_for_hangup(connection)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         error = _failure(mode, "graphql-transport-ws", url)
     assert type(error) is ResponseProtocolError
     assert "16 messages, the limit of the client" in str(error)
@@ -2167,7 +2147,7 @@ def _talk_then_vanish(vanish: threading.Event) -> Callable[[socket.socket], None
         peer.acknowledge()
         peer.send(_message({"type": "next", "payload": {"data": {"counter": 1}}}))
         assert vanish.wait(_STEP_TIMEOUT)
-        _reset(connection)
+        reset_on_close(connection)
 
     return talk
 
@@ -2207,7 +2187,7 @@ def test_a_failed_keepalive_interrupts_an_async_subscription(
         await asyncio.sleep(_STEP_TIMEOUT)
 
     with (
-        _tcp_server(_talk_then_vanish(vanish)) as url,
+        tcp_server(_talk_then_vanish(vanish)) as url,
         pytest.raises(SubscriptionInterruptedError) as caught,
     ):
         run_async(_hold_a_subscription(url, vanish, hold))
@@ -2229,7 +2209,7 @@ def test_independent_failures_of_an_async_websocket_come_as_a_group(
             raise error
 
     with (
-        _tcp_server(_talk_then_vanish(vanish)) as url,
+        tcp_server(_talk_then_vanish(vanish)) as url,
         pytest.RaisesGroup(KeyError, SubscriptionInterruptedError) as caught,
     ):
         run_async(_hold_a_subscription(url, vanish, hold))
@@ -2244,7 +2224,7 @@ def test_independent_failures_of_an_async_websocket_come_as_a_group(
 
 def test_the_response_of_an_error_keeps_its_request():
     options = GQLClientOptions(headers={"Authorization": "Bearer token"})
-    with _tcp_server(_answering(_response(502, b"Bad Gateway"))) as url:
+    with tcp_server(_answering(_response(502, b"Bad Gateway"))) as url:
         error = _failure("sync", "query", url, options)
     assert isinstance(error, HTTPResponseError)
     assert error.response.request.headers["Authorization"] == "Bearer token"
@@ -2271,7 +2251,7 @@ async def _run_readme_retry(answers: list[bytes]) -> tuple[int | Exception, int]
         delays.append(delay)
         await asyncio.sleep(0)
 
-    with _tcp_server(talk) as url:
+    with tcp_server(talk) as url:
         namespace: dict[str, object] = {"GetUserQueryResult": list}
         exec(readme_block("get_user_patiently"), namespace)
         namespace["get_user"] = Operation(url)

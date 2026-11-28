@@ -1,8 +1,6 @@
 import asyncio
 import socket
-import struct
 import threading
-import time
 from collections.abc import AsyncGenerator
 from collections.abc import Awaitable
 from collections.abc import Callable
@@ -34,6 +32,9 @@ from tests.conftest import errors_read_by_form
 from tests.conftest import generated_package
 from tests.conftest import make_sse_subscription_app
 from tests.conftest import make_subscription_app
+from tests.conftest import read_request
+from tests.conftest import reset_on_close
+from tests.conftest import tcp_server
 from tests.conftest import use_package_client
 from tests.corpus.graphql_over_http import ERRORS_FORMS
 from tests.corpus.graphql_over_http import ErrorsForm
@@ -113,12 +114,18 @@ async def _sse_client(
             await client.close()
 
 
-async def _read_counters(client: AsyncGQLClient, into: list[int]) -> None:
+async def _read_counters(
+    client: AsyncGQLClient, record: Callable[[int], object]
+) -> None:
     async with client.subscribe(
         _CounterResult, _SUBSCRIPTION, variables={}, options={}
     ) as stream:
         async for item in stream:
-            into.append(item.counter)  # ruff: ignore[manual-list-comprehension]
+            record(item.counter)
+
+
+def _ignore(_counter: int) -> None:
+    pass
 
 
 async def test_events_arrive_while_the_response_is_still_open():
@@ -161,7 +168,7 @@ async def test_complete_ends_the_stream_without_waiting_for_the_response_end():
 
     async with _sse_client(handler) as client, asyncio.timeout(_STEP_TIMEOUT):
         counters: list[int] = []
-        await _read_counters(client, counters)
+        await _read_counters(client, counters.append)
         assert counters == [1]
         await disconnected.wait()
 
@@ -306,7 +313,7 @@ async def test_single_graphql_response_with_errors_raises_them():
 
     async with _sse_client(handler) as client:
         with pytest.raises(GraphQLResponseError, match="Cannot query"):
-            await _read_counters(client, [])
+            await _read_counters(client, _ignore)
 
 
 async def test_single_graphql_response_without_errors_is_not_a_stream():
@@ -318,7 +325,7 @@ async def test_single_graphql_response_without_errors_is_not_a_stream():
             ResponseProtocolError,
             match="Expected an event stream, got 'application/json'",
         ):
-            await _read_counters(client, [])
+            await _read_counters(client, _ignore)
 
 
 async def test_next_with_errors_ends_the_stream_with_them():
@@ -332,7 +339,7 @@ async def test_next_with_errors_ends_the_stream_with_them():
     counters: list[int] = []
     async with _sse_client(handler) as client:
         with pytest.raises(GraphQLResponseError, match="revoked"):
-            await _read_counters(client, counters)
+            await _read_counters(client, counters.append)
     assert counters == [1]
 
 
@@ -344,7 +351,7 @@ async def test_next_without_data_or_errors_is_an_error():
 
     async with _sse_client(handler) as client:
         with pytest.raises(ResponseProtocolError, match="No data in next payload"):
-            await _read_counters(client, [])
+            await _read_counters(client, _ignore)
 
 
 async def test_next_with_malformed_data_is_an_error():
@@ -355,7 +362,7 @@ async def test_next_with_malformed_data_is_an_error():
 
     async with _sse_client(handler) as client:
         with pytest.raises(ResponseProtocolError, match="Malformed next payload"):
-            await _read_counters(client, [])
+            await _read_counters(client, _ignore)
 
 
 async def _drain_events() -> None:
@@ -397,7 +404,7 @@ async def test_result_failing_validation_passes_through_as_validation_error():
 
     async with _sse_client(handler) as client:
         with pytest.raises(pydantic.ValidationError, match="counter"):
-            await _read_counters(client, [])
+            await _read_counters(client, _ignore)
 
 
 async def test_oversized_event_is_not_an_interruption():
@@ -412,7 +419,7 @@ async def test_oversized_event_is_not_an_interruption():
 
     async with _sse_client(handler) as client:
         with pytest.raises(ResponseProtocolError, match="byte limit") as error:
-            await _read_counters(client, [])
+            await _read_counters(client, _ignore)
     assert isinstance(error.value.__cause__, httpx2.SSEError)
     assert error.value.status_code == 200
 
@@ -430,7 +437,7 @@ async def test_event_of_another_type_is_an_error():
             ResponseProtocolError,
             match="Unexpected subscription event event: 'message'",
         ):
-            await _read_counters(client, [])
+            await _read_counters(client, _ignore)
 
 
 async def test_events_framed_with_crlf_and_heartbeat_comments_are_read():
@@ -446,7 +453,7 @@ async def test_events_framed_with_crlf_and_heartbeat_comments_are_read():
 
     counters: list[int] = []
     async with _sse_client(handler) as client:
-        await _read_counters(client, counters)
+        await _read_counters(client, counters.append)
     assert counters == [1]
 
 
@@ -466,7 +473,7 @@ async def test_response_ending_without_complete_is_an_interruption():
         with pytest.raises(
             SubscriptionInterruptedError, match="Event stream ended without complete"
         ):
-            await _read_counters(client, counters)
+            await _read_counters(client, counters.append)
     assert counters == [1]
     assert len(requests) == 1
 
@@ -481,12 +488,10 @@ async def test_response_broken_mid_body_is_an_interruption():
     counters: list[int] = []
     async with _sse_client(handler) as client:
         with pytest.raises(SubscriptionInterruptedError) as error:
-            await _read_counters(client, counters)
+            await _read_counters(client, counters.append)
     assert counters == [1]
     assert isinstance(error.value.__cause__, httpx2.RemoteProtocolError)
 
-
-_SOCKET_ADDRESS = pydantic.TypeAdapter(tuple[str, int])
 
 _RESET_RESPONSE_HEAD = b"\r\n".join((
     b"HTTP/1.1 200 OK",
@@ -497,43 +502,37 @@ _RESET_RESPONSE_HEAD = b"\r\n".join((
 ))
 
 
-# Answers one request with a stream holding a single event, then resets the
-# connection: SO_LINGER with a zero timeout makes close() send RST instead of
-# FIN. uvicorn has no way to abort a connection like that.
-def _reset_after_first_event(listener: socket.socket) -> None:
-    connection = listener.accept()[0]
-    with connection:
-        request = b""
-        while b"\r\n\r\n" not in request:
-            request += connection.recv(4096)
-        event = b'event: next\ndata: {"data": {"counter": 1}}\n\n'
-        chunk = f"{len(event):x}\r\n".encode() + event + b"\r\n"
-        connection.sendall(_RESET_RESPONSE_HEAD + chunk)
-        time.sleep(0.2)
-        connection.setsockopt(
-            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
-        )
+_RESET_EVENT = b'event: next\ndata: {"data": {"counter": 1}}\n\n'
+_RESET_CHUNK = f"{len(_RESET_EVENT):x}\r\n".encode() + _RESET_EVENT + b"\r\n"
 
 
 async def test_connection_reset_mid_stream_is_an_interruption():
     # A reset rather than a close: the pending read fails instead of seeing
-    # the body end.
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        _host, port = _SOCKET_ADDRESS.validate_python(listener.getsockname())
-        server = threading.Thread(target=_reset_after_first_event, args=(listener,))
-        server.start()
-        client = AsyncGQLClient(
-            subscription_protocol="graphql-sse", base_url=f"http://127.0.0.1:{port}/"
-        )
-        counters: list[int] = []
+    # the body end. uvicorn has no way to abort a connection like that. The
+    # reset waits until the client has handed the event over: data a reset
+    # overtakes is lost.
+    first_delivered = threading.Event()
+
+    def reset_after_first_event(connection: socket.socket) -> None:
+        read_request(connection)
+        connection.sendall(_RESET_RESPONSE_HEAD + _RESET_CHUNK)
+        delivered = first_delivered.wait(_STEP_TIMEOUT)
+        assert delivered, "The client never handed the first event over"
+        reset_on_close(connection)
+
+    counters: list[int] = []
+
+    def record(counter: int) -> None:
+        counters.append(counter)
+        first_delivered.set()
+
+    with tcp_server(reset_after_first_event) as url:
+        client = AsyncGQLClient(subscription_protocol="graphql-sse", base_url=url)
         try:
             with pytest.raises(SubscriptionInterruptedError) as error:
-                await _read_counters(client, counters)
+                await _read_counters(client, record)
         finally:
             await client.close()
-            server.join(_STEP_TIMEOUT)
     assert counters == [1]
     assert isinstance(error.value.__cause__, httpx2.ReadError)
 
@@ -547,7 +546,7 @@ async def test_silence_past_the_idle_timeout_is_an_interruption():
     counters: list[int] = []
     async with _sse_client(handler, stream_idle_timeout=0.2) as client:
         with pytest.raises(SubscriptionInterruptedError) as error:
-            await _read_counters(client, counters)
+            await _read_counters(client, counters.append)
     assert counters == [1]
     assert isinstance(error.value.__cause__, httpx2.ReadTimeout)
 
@@ -560,7 +559,7 @@ async def test_in_process_target_app_is_refused_for_sse():
     )
     try:
         with pytest.raises(ValueError, match="async_live_asgi_server"):
-            await _read_counters(client, [])
+            await _read_counters(client, _ignore)
     finally:
         await client.close()
 
